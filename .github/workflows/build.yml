@@ -1,0 +1,73 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build (Tauri, NSIS installer)
+        working-directory: desktop
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ferry-Windows
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/ferry_desktop.exe
+          if-no-files-found: error
+
+  ipad:
+    name: iPad app (unsigned .ipa)
+    runs-on: macos-14
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Build Rust core (static library)
+        run: cargo build --release -p ferry_core --lib --target aarch64-apple-ios
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+      - name: Build app (no signing; Sideloadly signs it on install)
+        run: |
+          xcodebuild -project ios/Ferry.xcodeproj -scheme Ferry -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package .ipa
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Ferry.app Payload/
+          zip -qry Ferry-iPad.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ferry-iPad
+          path: Ferry-iPad.ipa
+          if-no-files-found: error
+
+  lab:
+    name: Transfer tests (lossy-link lab)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build core, CLI and node harness
+        run: cargo build --release -p ferry_core --bins --examples
+      - name: Run tests (network namespaces need root)
+        run: |
+          gcc -O2 -o lab/tunem lab/tunem.c
+          sudo apt-get install -y -q iproute2
+          sudo FERRY5_BIN=$PWD/target/release/ferry python3 -B lab/test_ferry5.py
+          sudo python3 -B lab/test_node.py

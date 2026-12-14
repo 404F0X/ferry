@@ -1,0 +1,9 @@
+/target/
+/build/
+/Payload/
+*.ipa
+lab/tunem
+desktop/gen/
+ios/Ferry.xcodeproj/
+ios/Info.plist
+__pycache__/
