@@ -47,3 +47,14 @@
 - 发送方取消：先停掉所有连接，再尽力发一个 CANCEL，收端界面随即显示"已取消"。
 - App 模式下，完成的文件改名后放进用户可见的目录（Windows：下载\Ferry；iPad：文件 › Ferry），重名时加 " (1)"。同一个文件再发一次会得到新的副本，不会只回放旧回执。断点续传仍然按"描述"识别作业，所以中断后重新发起请求，也能接着之前的进度传。
 - 设备身份：首次启动时生成 ECDSA P‑256 自签名证书。mDNS/Bonjour 的 TXT 记录：`id`（随机设备号）、`n`（名称）、`k`（tablet/desktop/laptop/phone）、`fp`（证书 DER 的 SHA‑256）、`v=5`。服务类型为 `_ferry._udp`，端口就是收端的 UDP/TCP 端口。
+
+## 数据线（0.7 新增，src/usb.rs）
+
+苹果的 usbmux（iTunes、Sideloadly 用的就是它）能把电脑上的一条 TCP 连接，经 USB 线接到 iPad 上的某个端口。限制是**只有电脑能发起连接**。
+
+- 电脑（`usb: "host"`）：连接 `127.0.0.1:27015`（Windows 的 Apple Mobile Device Service），发 `Listen`，收到 `Attached`（`ConnectionType = USB`）后，用 `Connect{DeviceID, PortNumber = htons(47319)}` 打开到 iPad 中转端口的隧道，写入 `FERRYCTL`，然后双方各发一条 hello：`{name, kind, fp, port}`，帧格式是 4 字节大端长度加 JSON。
+- iPad（`usb: "device"`）：在 `127.0.0.1:47319` 上运行中转端口。
+- 电脑 → iPad：每条传输通道都是一次 `Connect` 到 iPad 的 Ferry 端口，里面跑正常的 TLS + Ferry 协议。
+- iPad → 电脑：iPad 在控制连接上发 `{"open": "<16 字节随机 id 的 hex>"}`；电脑再 `Connect` 到中转端口，写入 `FERRYTUN` 和这个 id，然后把这条连接直接交给自己的接收端（`Server::adopt`）。中转端口按 id 把它交给正在等待的发送方。
+- 传输：只用 TCP（usbmux 不转发 UDP），固定 8 条通道，不设拥塞控制算法；压缩、分块校验和断点续传都和 Wi‑Fi 一样。拔线后对端从列表中消失，同一个 id 在重新插上后恢复，正在重试的传输会找到新的隧道，从断点继续。
+- 测试：`lab/fake_usbmuxd.py` 按真实格式实现了 Listen/Attached/Detached/Connect；`SIGUSR1` 模拟拔线，`SIGUSR2` 模拟插回。

@@ -31,6 +31,8 @@ pub struct Opts {
     /// Raw bytes the receiver has confirmed, for progress display.
     pub progress: Option<Arc<AtomicU64>>,
     pub cancel: Option<Arc<Cancel>>,
+    /// Open the byte pipe some other way (cable tunnel). Implies TCP lanes, no QUIC.
+    pub dial: Option<crate::usb::Dialer>,
 }
 
 /// Abort a transfer from another task (user pressed "cancel").
@@ -106,6 +108,7 @@ struct Sched {
     last_progress: Instant,
     stats: Stats,
     cc: String,
+    quic: Option<serde_json::Value>,
 }
 
 struct Shared {
@@ -490,7 +493,14 @@ async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(sh: &Arc<Shared>
 }
 
 async fn session(sh: &Arc<Shared>, lane: u16) -> io::Result<()> {
-    let tcp = net::connect(sh.opts.addr, &sh.opts.net).await?;
+    let tcp = match &sh.opts.dial {
+        Some(d) => {
+            let t = tokio::time::timeout(Duration::from_secs(8), d()).await.map_err(|_| bad("cable dial timeout"))??;
+            let _ = net::tune(&socket2::SockRef::from(&t), &sh.opts.net, true);
+            t
+        }
+        None => net::connect(sh.opts.addr, &sh.opts.net).await?,
+    };
     let cc = net::cc_name(&tcp);
     sh.socks.lock().unwrap().insert(lane, socket2::SockRef::from(&tcp).try_clone()?);
     let _reg = Registered(sh, lane);
@@ -648,6 +658,13 @@ async fn quic_session(sh: &Arc<Shared>, lane: u16) -> io::Result<()> {
         r = workers => r,
         r = ctl => r,
     };
+    // What the path looked like to QUIC: the first thing to read when a transfer is slow.
+    let q = conn.stats().path;
+    sh.s.lock().unwrap().quic = Some(serde_json::json!({
+        "remote": conn.remote_address().to_string(), "rtt_ms": q.rtt.as_secs_f64() * 1e3,
+        "min_rtt_ms": q.min_rtt.as_secs_f64() * 1e3, "cwnd": q.cwnd, "mtu": q.current_mtu,
+        "sent_packets": q.sent_packets, "lost_packets": q.lost_packets, "congestion_events": q.congestion_events,
+    }));
     if sh.finished() {
         conn.close(0u32.into(), b"done");
     }
@@ -753,7 +770,7 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
         s: Mutex::new(Sched {
             queue: VecDeque::new(), inflight: HashMap::new(), acked: vec![false; n as usize], nacked: 0,
             hashes: vec![None; n as usize], incarnation: None, fin_lane: None, done: None, fatal: None,
-            ack_ewma: 0.0, last_progress: Instant::now(), stats: Stats::default(), cc: String::new(),
+            ack_ewma: 0.0, last_progress: Instant::now(), stats: Stats::default(), cc: String::new(), quic: None,
         }),
         note: Notify::new(), file: Arc::new(file), path, stamp: st, job: desc.job(), desc, n, tls, opts, started,
         socks: Mutex::new(HashMap::new()), end: Notify::new(),
@@ -763,7 +780,7 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
     });
     // Transport: QUIC unless it cannot even complete a handshake (UDP blocked), then TCP.
     let mut transport = "tcp";
-    if sh.opts.transport != Transport::Tcp {
+    if sh.opts.transport != Transport::Tcp && sh.opts.dial.is_none() {
         let (ep, cfg) = sh.quic.as_ref().unwrap();
         let tries = ep.connect_with(cfg.clone(), sh.opts.addr, "ferry-lan").map_err(|e| bad(e.to_string()))?;
         match tokio::time::timeout(Duration::from_millis(1500), tries).await {
@@ -875,7 +892,7 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
         "file_MBps": sh.desc.size as f64 / 1e6 / el,
         "data_bytes": st.data_bytes, "dup_bytes": st.dup_bytes, "resent_chunks": st.resent_chunks,
         "repair_chunks": st.repair_chunks, "reconnects": st.reconnects, "reused_chunks": st.reused_chunks,
-        "first_data_s": st.first_data_s,
+        "first_data_s": st.first_data_s, "quic": s.quic.clone(),
     }))
 }
 

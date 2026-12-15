@@ -428,9 +428,15 @@ pub struct Server {
     exit: tokio::sync::Notify,
     next: AtomicU64,
     pub local: std::net::SocketAddr,
+    acceptor: tokio_rustls::TlsAcceptor,
 }
 
 impl Server {
+    /// Serve a connection that did not come through our listener (a cable tunnel).
+    pub fn adopt(self: &Arc<Self>, sock: tokio::net::TcpStream) {
+        let _ = net::tune(&socket2::SockRef::from(&sock), &self.opts.net, false);
+        tokio::spawn(serve_tcp(self.clone(), sock, "usb".into()));
+    }
     pub fn add_token(&self, token: [u8; 32], batch: Arc<Batch>) {
         self.tokens.lock().unwrap().insert(token, batch);
     }
@@ -761,6 +767,22 @@ async fn quic_conn(srv: Arc<Server>, inc: quinn::Incoming) -> io::Result<()> {
 }
 
 /// Start listening (TCP + QUIC on one port number). Returns once bound.
+async fn serve_tcp(srv: Arc<Server>, sock: tokio::net::TcpStream, peer: String) {
+    let tls = match tokio::time::timeout(Duration::from_secs(10), srv.acceptor.accept(sock)).await {
+        Ok(Ok(t)) => t,
+        _ => return,
+    };
+    if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
+        return;
+    }
+    let (rd, wr) = tokio::io::split(tls);
+    if let Err(e) = serve(srv, rd, wr, None).await {
+        if std::env::var_os("FERRY_DEBUG").is_some() {
+            eprintln!("ferry tcp {peer}: {e}");
+        }
+    }
+}
+
 pub async fn start(addr: std::net::SocketAddr, tls: Arc<rustls::ServerConfig>, opts: Opts) -> io::Result<Arc<Server>> {
     // Same port for TCP and UDP; with port 0 retry until both are free.
     let mut tries = 0;
@@ -775,9 +797,9 @@ pub async fn start(addr: std::net::SocketAddr, tls: Arc<rustls::ServerConfig>, o
     };
     let mut inc = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut inc).map_err(|_| bad("rng"))?;
-    let srv = Arc::new(Server { opts, tokens: Default::default(), jobs: Default::default(), incarnation: inc,
-        exit: Default::default(), next: AtomicU64::new(1), local });
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let srv = Arc::new(Server { opts, tokens: Default::default(), jobs: Default::default(), incarnation: inc,
+        exit: Default::default(), next: AtomicU64::new(1), local, acceptor });
     let s2 = srv.clone();
     tokio::spawn(async move {
         let srv = s2;
@@ -788,22 +810,7 @@ pub async fn start(addr: std::net::SocketAddr, tls: Arc<rustls::ServerConfig>, o
                     if !lan_ok(peer.ip()) || net::tune(&socket2::SockRef::from(&sock), &srv.opts.net, false).is_err() {
                         continue;
                     }
-                    let (srv, acceptor) = (srv.clone(), acceptor.clone());
-                    tokio::spawn(async move {
-                        let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(sock)).await {
-                            Ok(Ok(t)) => t,
-                            _ => return,
-                        };
-                        if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
-                            return;
-                        }
-                        let (rd, wr) = tokio::io::split(tls);
-                        if let Err(e) = serve(srv, rd, wr, None).await {
-                            if std::env::var_os("FERRY_DEBUG").is_some() {
-                                eprintln!("ferry tcp {peer}: {e}");
-                            }
-                        }
-                    });
+                    tokio::spawn(serve_tcp(srv.clone(), sock, peer.to_string()));
                 }
                 Some(inc) = endpoint.accept() => {
                     let srv = srv.clone();

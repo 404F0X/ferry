@@ -88,7 +88,7 @@
 
   S = { mode: 'idle', t: 0, prog: 0, dprog: 0, speed: 0, dspeed: 0, total: 0, src: -1, dir: 1, hover: -1, flow: 0, lastDrag: 0,
     files: [], count: 0, hint: '', capT: '', capD: '', capKind: 'none', capRed: false, btn: '选择文件', btnKind: 'primary',
-    xfer: null, offer: null, offers: [], started: false, retract: false, me: { name: '' }, peers: [], dev: [], devDirty: true };
+    xfer: null, offer: null, offers: [], started: false, retract: false, me: { name: '' }, peers: [], lan: [], usb: [], dev: [], devDirty: true };
 
   // ---------- devices ----------
   let devEls = [];
@@ -106,7 +106,7 @@
       const b = add(`<button class="dev" aria-label="${esc(d.name)}">
         <span style="position:relative;width:76px;height:76px;display:flex;align-items:center;justify-content:center">
           <svg class="ring" width="76" height="76" viewBox="0 0 76 76" aria-hidden="true"><circle cx="38" cy="38" r="35.5" fill="none" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"></circle></svg>
-          <span class="avatar">${svgIcon(d.icon, 32, d.more ? 3 : 1.6)}</span></span>
+          <span class="avatar">${svgIcon(d.icon, 32, d.more ? 3 : 1.6)}</span>${d.peer && d.peer.usb ? '<span class="cable" title="数据线">USB</span>' : ''}</span>
         <span class="name ell">${esc(d.name)}</span><span class="status"></span></button>`, devLayer);
       b.addEventListener('click', () => { b.blur(); pickDevice(i); });
       b.addEventListener('pointerdown', () => to('dp' + i, 0.92, 0.2, 0));
@@ -117,7 +117,8 @@
     S.dev.forEach((d, i) => { sp['a' + i].x = sp['a' + i].to = ready ? 1 : 0.45; });
     S.devDirty = false;
     sub.textContent = `${S.me.name || '这台设备'} · ${S.denied ? '本地网络已关闭' : S.peers.length ? S.peers.length + ' 台设备可用' : '没有找到设备'}`;
-    devLayer.style.display = S.denied ? 'none' : '';
+    // Without local network access the cable still works, so cable peers stay visible.
+    devLayer.style.display = S.denied && !S.usb.length ? 'none' : '';
   }
   const flowing = () => S.mode === 'sending' || S.mode === 'receiving';
   const canRelayout = () => !flowing() && S.mode !== 'done' && !drag;
@@ -220,7 +221,7 @@
     if (dt > 0.05) { const inst = Math.max(0, bytes - S.lastB) / dt / 1e6; S.speed = inst; S.lastB = bytes; S.lastBt = S.t; }
     S.total = total || S.total; S.prog = S.total ? Math.min(1, bytes / S.total) : 1;
   }
-  function finish(paths) {
+  function finish(paths, stats) {
     const wasSend = S.mode === 'sending', i = S.src, d = S.dev[i] || { x: CX, name: '' };
     S.mode = 'done'; S.prog = 1; S.xfer = null;
     to('flowA', 0, 0.3, 0); buzz('success');
@@ -229,13 +230,15 @@
     if (wasSend) {
       to('sx', d.x, 0.55, 0); to('sy', DY, 0.55, 0); to('ss', 0.25, 0.55, 0); later(0.3, () => to('so', 0, 0.2, 0));
       to('badge', 0, 0.2, 0); later(0.25, () => to('ring', 0, 0.35, 0));
-      setCap('done', '已发送', `${S.count} 个项目已发送到“${d.name}”`);
+      const sec = stats && stats.elapsed_s ? stats.elapsed_s : (S.t - (S.start || S.t));
+      setCap('done', '已发送', `${S.count} 个项目 · 平均 ${sec > 0 ? (S.total / 1e6 / sec).toFixed(1) : '—'} MB/秒 · 轻点看详情`);
       later(0.75, () => to('plus', 1, 0.45));
       later(1.8, () => goIdle(true));
     } else {
       later(0.2, () => to('ring', 0, 0.35, 0));
       showThumbs(true, 0.06); later(0.15, () => to('badge', 1, 0.4, 0.3));
-      setCap('done', `已存储到${F.saveLabel}`, `${S.count} 个项目 · ${fmt(S.total)}`);
+      const sec = S.t - (S.start || S.t);
+      setCap('done', `已存储到${F.saveLabel}`, `${S.count} 个项目 · ${fmt(S.total)} · 平均 ${sec > 0 ? (S.total / 1e6 / sec).toFixed(1) : '—'} MB/秒`);
       S.lastSaved = paths || [];
       later(2.6, () => goIdle());
     }
@@ -247,7 +250,7 @@
     setStatus(i, title, true); buzz('error');
     setCap('fail', title, detail || '', true); setBtn('', '');
     S.mode = 'done'; S.xfer = null;
-    later(2.2, () => { setStatus(i, ''); if (wasSend && S.files.length) goReady(); else goIdle(); });
+    later(4.5, () => { setStatus(i, ''); if (wasSend && S.files.length) goReady(); else goIdle(); });
   }
   function cancelFlow() {
     if (S.xfer) F.cancel(S.xfer.id, S.xfer.dir);
@@ -319,12 +322,49 @@
       <div style="font-size:17px;font-weight:600;margin-top:10px">这台设备</div>
       <div style="font-size:15px;color:var(--muted);margin-top:2px;text-align:center">附近的人会看到这个名字</div>
       <input class="field" maxlength="40" value="${esc(S.me.name || '')}" aria-label="设备名称">
+      <div class="cell" style="padding:12px 16px;font-size:13px;color:var(--muted)">
+        <div style="margin-bottom:8px">传输方式（排查速度问题时可以手动切换）</div>
+        <div class="seg" data-k="transport"><button data-v="auto">自动</button><button data-v="quic">QUIC</button><button data-v="tcp">TCP</button></div>
+        <div style="margin:12px 0 8px">压缩</div>
+        <div class="seg" data-k="compress"><button data-v="auto">自动</button><button data-v="off">关闭</button></div></div>
+      <button data-a="diag" class="cell row" style="justify-content:space-between;font-size:17px;padding:13px 16px"><span>诊断信息</span><span style="color:var(--muted)">›</span></button>
       <div style="align-self:stretch;display:flex;gap:12px;margin-top:20px"><button data-a="ok" class="pill" style="background:var(--accent);color:#FFFFFF">完成</button></div>`);
+    const paint = (p) => sheet.querySelectorAll('.seg').forEach((g) => g.querySelectorAll('button').forEach((b) => b.classList.toggle('on', p[g.dataset.k] === b.dataset.v)));
+    if (F.call) F.call({ cmd: 'get_prefs' }).then(paint).catch(() => {});
+    sheet.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
+      const req = { cmd: 'set_prefs' };
+      sheet.querySelectorAll('.seg').forEach((g) => { const on = g.querySelector('.on'); req[g.dataset.k] = on ? on.dataset.v : 'auto'; });
+      req[b.parentElement.dataset.k] = b.dataset.v;
+      F.call(req).then(paint);
+    }));
+    sheet.querySelector('[data-a=diag]').addEventListener('click', showDiag);
     const input = sheet.querySelector('input');
     const done = () => { const v = input.value.trim(); if (v && v !== S.me.name) { S.me.name = v; F.setName(v); sub.textContent = `${v} · ${S.peers.length} 台设备可用`; } input.blur(); closeSheet(); };
     sheet.querySelector('[data-a=ok]').addEventListener('click', done);
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(); });
   }
+  async function showDiag() {
+    let text = '（没有诊断信息）';
+    try { const r = await F.call({ cmd: 'diag' }); text = r.text || text; } catch (e) {}
+    const folder = S.lastSaved && S.lastSaved.length && F.canOpenFolder;
+    openSheet('diag', `<div style="font-size:17px;font-weight:600;margin-top:6px">诊断信息</div>
+      <div style="font-size:13px;color:var(--muted);margin-top:2px">发给开发者时，整段复制即可</div>
+      <textarea class="diag" readonly>${esc(text)}</textarea>
+      <div style="align-self:stretch;display:flex;gap:12px;margin-top:16px">
+        <button data-a="copy" class="pill" style="background:var(--fill);color:var(--fg)">复制</button>
+        ${F.openLog ? '<button data-a="log" class="pill" style="background:var(--fill);color:var(--fg)">打开日志文件</button>' : ''}
+        ${folder ? '<button data-a="dir" class="pill" style="background:var(--fill);color:var(--fg)">打开文件夹</button>' : ''}</div>`);
+    const ta = sheet.querySelector('textarea'); ta.scrollTop = ta.scrollHeight;
+    sheet.querySelector('[data-a=copy]').addEventListener('click', (ev) => {
+      ta.focus(); ta.select(); let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) {}
+      if (!ok && navigator.clipboard) navigator.clipboard.writeText(ta.value).then(() => {}, () => {});
+      ev.currentTarget.textContent = '已复制';
+    });
+    const lg = sheet.querySelector('[data-a=log]'); if (lg) lg.addEventListener('click', () => F.openLog());
+    const dr = sheet.querySelector('[data-a=dir]'); if (dr) dr.addEventListener('click', () => F.openFolder());
+  }
+
   function showAllDevices() {
     const items = S.peers.map((p, k) => `<button data-k="${k}" class="list-item" style="align-self:stretch"><span style="width:36px;height:36px;border-radius:50%;background:linear-gradient(180deg,#A5ABB8,#858994);display:flex;align-items:center;justify-content:center;color:#fff;flex:none">${svgIcon(iconFor(p.kind), 20)}</span><span class="ell" style="flex:1">${esc(p.name)}</span></button>`).join('<div class="sep" style="margin-left:64px"></div>');
     openSheet('devices', `<div style="font-size:17px;font-weight:600;margin-top:6px">附近的设备</div>
@@ -364,7 +404,7 @@
   platter.addEventListener('click', () => { if (performance.now() - S.lastDrag < 350) return; if (S.mode === 'idle') chooseFiles(); });
   btnGear.addEventListener('click', showSettings);
   btnFolder.addEventListener('click', () => F.openFolder && F.openFolder());
-  cap.addEventListener('click', () => { if (S.capKind === 'done' && F.openFolder && S.lastSaved && S.lastSaved.length) F.openFolder(); });
+  cap.addEventListener('click', () => { if (S.capKind === 'done' || S.capKind === 'fail') showDiag(); });
 
   let drag = null, scale = 1;
   const nearest = (x, y, limit) => { let best = -1, bd = limit; S.dev.forEach((d, i) => { if (d.more) return; const dd = Math.hypot(d.x - x, DY - y); if (dd < bd) { bd = dd; best = i; } }); return best; };
@@ -423,9 +463,13 @@
   // ---------- events from the core ----------
   F.onEvent((e) => {
     switch (e.ev) {
-      case 'peers': {
-        const ps = (e.peers || []).filter((p) => p.addr && p.port);
-        const key = (l) => l.map((p) => p.id + p.name + (p.addrs || [p.addr]).join(',')).join('|');
+      case 'peers': case 'usb_peers': {
+        if (e.ev === 'peers') S.lan = (e.peers || []).filter((p) => p.addr && p.port);
+        else S.usb = (e.peers || []).filter((p) => p.usb && p.fp);
+        // A device on the cable is shown once, as the cable (faster, and works with no Wi-Fi).
+        const fps = new Set(S.usb.map((p) => p.fp));
+        const ps = [...S.usb, ...S.lan.filter((p) => !fps.has(p.fp))];
+        const key = (l) => l.map((p) => p.id + p.name + (p.usb ? 'usb' : (p.addrs || [p.addr]).join(','))).join('|');
         if (key(ps) !== key(S.peers)) { S.peers = ps; S.devDirty = true; if (canRelayout()) layoutDevices(); }
         break;
       }
@@ -442,10 +486,10 @@
       case 'send': case 'recv': {
         if (!S.xfer || S.xfer.id !== e.id || S.xfer.dir !== e.ev) break;
         if (e.state === 'sending' || e.state === 'receiving') { if (e.bytes > 0 || e.state === 'receiving') progress(e.bytes, e.total); }
-        else if (e.state === 'done') { progress(e.total, e.total); finish(e.paths); }
+        else if (e.state === 'done') { progress(e.total, e.total); finish(e.paths, e.stats); }
         else if (e.state === 'rejected') fail('已拒绝', `“${(S.dev[S.src] || {}).name || '对方'}”拒绝了这次共享`);
         else if (e.state === 'canceled_by_peer' || e.state === 'canceled') fail('已取消', e.ev === 'send' ? '对方取消了接收' : '对方取消了发送');
-        else if (e.state === 'failed') fail(e.ev === 'send' ? '发送失败' : '接收失败', e.error ? String(e.error).slice(0, 60) : '');
+        else if (e.state === 'failed') fail(e.ev === 'send' ? '发送失败' : '接收失败', (e.error ? String(e.error).slice(0, 34) + '… · ' : '') + '轻点看详情');
         break;
       }
     }
@@ -543,7 +587,7 @@
     if (capD.textContent !== d) capD.textContent = d;
     capT.style.color = S.capRed ? th.red : '';
     cap.style.opacity = clamp(sp.cap.x).toFixed(3); cap.style.transform = `translateY(${(6 * (1 - clamp(sp.cap.x))).toFixed(1)}px)`;
-    cap.style.pointerEvents = S.capKind === 'done' && F.canOpenFolder ? 'auto' : 'none';
+    cap.style.pointerEvents = S.capKind === 'done' || S.capKind === 'fail' ? 'auto' : 'none';
     // main button
     const k = S.btnKind;
     mainBtn.style.background = k === 'primary' ? th.accent : th.fill;
@@ -580,6 +624,9 @@
   }
   layoutDevices(); goIdle(true);
   requestAnimationFrame(loop);
-  F.init().then((info) => { S.me = info || {}; layoutDevices(); }).catch(() => {});
+  F.init().then((info) => {
+    S.me = info || {}; layoutDevices();
+    F.call({ cmd: 'usb_peers' }).then((r) => { if (r && r.peers && r.peers.length) window.__ferryEvent({ ev: 'usb_peers', peers: r.peers }); }).catch(() => {});
+  }).catch(() => {});
   window.__ferryDebug = { S, sp };
 })();

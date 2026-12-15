@@ -50,7 +50,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandlerWithReply
         try? fm.createDirectory(at: support, withIntermediateDirectories: true)
         try? fm.createDirectory(at: receivedDir, withIntermediateDirectories: true)
         info = Core.start(config: ["name": name, "kind": kind, "data_dir": support.path,
-                                   "out_dir": receivedDir.path, "port": 0]) { [weak self] json in
+                                   "out_dir": receivedDir.path, "port": 0, "usb": "device"]) { [weak self] json in
             self?.web.evaluateJavaScript("window.__ferryEvent(\(json))", completionHandler: nil)
         }
         if info["error"] == nil {

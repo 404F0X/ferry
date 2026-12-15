@@ -29,7 +29,7 @@ pub extern "C" fn ferry_start(cfg: *const c_char, cb: extern "C" fn(*const c_cha
     let s = |k: &str| c[k].as_str().unwrap_or("").to_string();
     let cfg = NodeConfig {
         name: s("name"), kind: s("kind"), data_dir: s("data_dir").into(), out_dir: s("out_dir").into(),
-        port: c["port"].as_u64().unwrap_or(0) as u16,
+        port: c["port"].as_u64().unwrap_or(0) as u16, usb: s("usb"),
     };
     let emit = Arc::new(move |v: Value| {
         if let Ok(cs) = CString::new(v.to_string()) {

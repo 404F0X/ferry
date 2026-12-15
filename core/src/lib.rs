@@ -9,3 +9,4 @@ pub mod proto;
 pub mod quic;
 pub mod recv;
 pub mod send;
+pub mod usb;

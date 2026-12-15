@@ -72,3 +72,4 @@ jobs:
           sudo apt-get install -y -q iproute2
           sudo FERRY5_BIN=$PWD/target/release/ferry python3 -B lab/test_ferry5.py
           sudo python3 -B lab/test_node.py
+          sudo python3 -B lab/test_usb.py

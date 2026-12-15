@@ -12,10 +12,11 @@ def sha(p):
     with open(p,"rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 
 class NodeProc:
-    def __init__(self,ns,name,root,port=0):
+    def __init__(self,ns,name,root,port=0,usb="",env=None):
         self.root=root;self.out=root/"Downloads";self.q=queue.Queue();self.events=[]
-        self.p=subprocess.Popen(["ip","netns","exec",ns,str(DEMO),name,str(root/"data"),str(self.out),str(port)],
-            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        self.p=subprocess.Popen(["ip","netns","exec",ns,str(DEMO),name,str(root/"data"),str(self.out),str(port),usb],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,
+            env={**os.environ,**(env or {})})
         threading.Thread(target=self._read,daemon=True).start()
         self.info=self.wait(lambda e:e["ev"]=="ready")["info"]
     def _read(self):
@@ -37,6 +38,9 @@ class NodeProc:
         raise AssertionError(f"timeout waiting; recent: {self.events[-5:]}")
     def stop(self):
         self.p.kill();self.p.wait()
+        for f in (self.p.stdin,self.p.stdout):
+            try:f.close()
+            except Exception:pass
 
 class NodeTests(unittest.TestCase):
     @classmethod

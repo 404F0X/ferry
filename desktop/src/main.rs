@@ -73,6 +73,11 @@ fn open_downloads(st: tauri::State<'_, App>, app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn open_log(st: tauri::State<'_, App>, app: tauri::AppHandle) {
+    let _ = app.opener().open_path(st.data.join("ferry-log.txt").display().to_string(), None::<&str>);
+}
+
+#[tauri::command]
 fn reveal(app: tauri::AppHandle, path: String) {
     let _ = app.opener().reveal_item_in_dir(path);
 }
@@ -104,7 +109,7 @@ fn main() {
             let kind = "desktop".to_string();
             let handle = app.handle().clone();
             let emit = Arc::new(move |v: Value| { let _ = handle.emit("ferry", v); });
-            let node = Node::start(NodeConfig { name: name.clone(), kind: kind.clone(), data_dir: data.clone(), out_dir: out.clone(), port: 0 }, emit)
+            let node = Node::start(NodeConfig { name: name.clone(), kind: kind.clone(), data_dir: data.clone(), out_dir: out.clone(), port: 0, usb: "host".into() }, emit)
                 .map_err(|e| format!("Ferry could not start: {e}"))?;
             let info = node.info();
             let peers_cache: Arc<Mutex<Vec<Value>>> = Default::default();
@@ -128,7 +133,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![ferry_init, ferry_call, pick_files, set_name, open_downloads, reveal])
+        .invoke_handler(tauri::generate_handler![ferry_init, ferry_call, pick_files, set_name, open_downloads, open_log, reveal])
         .run(tauri::generate_context!())
         .expect("error while running Ferry");
 }

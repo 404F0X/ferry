@@ -3,7 +3,7 @@
 //! and receive JSON events through `emit`.
 use crate::net::{self, NetOpts};
 use crate::proto::*;
-use crate::{quic, recv, send};
+use crate::{quic, recv, send, usb};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io;
@@ -24,6 +24,25 @@ pub struct NodeConfig {
     /// Where received files are saved.
     pub out_dir: PathBuf,
     pub port: u16,
+    /// Cable transfers: "host" on the computer (talks to usbmuxd), "device" on the iPad
+    /// (runs the hub the computer dials), anything else = off.
+    pub usb: String,
+}
+
+/// How to reach a peer: its Wi-Fi addresses, or the cable.
+#[derive(Clone)]
+enum Route {
+    Lan(Vec<SocketAddr>),
+    Usb(String, usb::Dialer),
+}
+
+impl Route {
+    fn label(&self) -> String {
+        match self {
+            Route::Lan(a) => a.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "),
+            Route::Usb(id, _) => format!("cable ({id})"),
+        }
+    }
 }
 
 struct Inner {
@@ -34,6 +53,12 @@ struct Inner {
     pending: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>,
     sends: Mutex<HashMap<u64, Arc<send::Cancel>>>,
     next_send: AtomicU64,
+    log: Mutex<std::collections::VecDeque<String>>,
+    log_path: PathBuf,
+    /// (transport, compression) chosen in Settings, for A/B testing on a real network.
+    prefs: Mutex<(send::Transport, Option<i32>)>,
+    data_dir: PathBuf,
+    usb: usb::Registry,
 }
 
 pub struct Node {
@@ -98,11 +123,46 @@ impl Node {
         std::fs::create_dir_all(&opts.inbox)?;
         let bind: SocketAddr = (IpAddr::from([0u8, 0, 0, 0]), cfg.port).into();
         let server = rt.block_on(recv::start(bind, tls, opts))?;
+        let log_path = cfg.data_dir.join("ferry-log.txt");
+        if std::fs::metadata(&log_path).map(|m| m.len() > 2 << 20).unwrap_or(false) {
+            let _ = std::fs::rename(&log_path, cfg.data_dir.join("ferry-log.old.txt"));
+        }
+        let prefs = std::fs::read_to_string(cfg.data_dir.join("prefs.json")).ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| parse_prefs(&v)).unwrap_or((send::Transport::Auto, None));
         let inner = Arc::new(Inner {
             name: Mutex::new((cfg.name, cfg.kind)), fp, server, emit,
             pending: Default::default(), sends: Default::default(), next_send: AtomicU64::new(1),
+            log: Default::default(), log_path, prefs: Mutex::new(prefs), data_dir: cfg.data_dir.clone(),
+            usb: Default::default(),
         });
+        {
+            let n = inner.name.lock().unwrap().clone();
+            inner.log(format!("start: ferry {} on {} {}, \"{}\" ({}), port {}, fp {}…",
+                env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, n.0, n.1,
+                inner.server.local.port(), &inner.fp[..12]));
+            inner.log(format!("prefs: {}", prefs_json(&prefs)));
+        }
         *slot.lock().unwrap() = Some(Arc::downgrade(&inner));
+        if cfg.usb == "host" || cfg.usb == "device" {
+            let w = Arc::downgrade(&inner);
+            let me: usb::Me = Arc::new(move || w.upgrade().map(|i| {
+                let n = i.name.lock().unwrap();
+                json!({"name": n.0, "kind": n.1, "fp": i.fp, "port": i.server.local.port()})
+            }).unwrap_or(Value::Null));
+            let w = Arc::downgrade(&inner);
+            let changed: usb::OnChange = Arc::new(move || if let Some(i) = w.upgrade() {
+                (i.emit)(json!({"ev": "usb_peers", "peers": usb::snapshot(&i.usb)}));
+            });
+            let w = Arc::downgrade(&inner);
+            let log: usb::Log = Arc::new(move |l| if let Some(i) = w.upgrade() { i.log(l) });
+            let _g = rt.enter();
+            if cfg.usb == "host" {
+                let srv = inner.server.clone();
+                usb::start_host(me, Arc::new(move |s| srv.adopt(s)), inner.usb.clone(), changed, log);
+            } else if let Err(e) = usb::start_hub(me, inner.usb.clone(), changed, log.clone()) {
+                log(format!("usb: hub could not start on port {}: {e}", usb::HUB_PORT));
+            }
+        }
         Ok(Node { rt, inner })
     }
 
@@ -115,6 +175,20 @@ impl Node {
     pub fn call(&self, req: &Value) -> Value {
         let r: io::Result<Value> = (|| match req["cmd"].as_str().unwrap_or("") {
             "info" => Ok(self.info()),
+            "diag" => {
+                let l = self.inner.log.lock().unwrap();
+                let text: Vec<&str> = l.iter().map(|s| s.as_str()).collect();
+                Ok(json!({"text": text.join("\n"), "log_path": self.inner.log_path.display().to_string()}))
+            }
+            "usb_peers" => Ok(json!({"peers": usb::snapshot(&self.inner.usb)})),
+            "get_prefs" => Ok(prefs_json(&self.inner.prefs.lock().unwrap())),
+            "set_prefs" => {
+                let p = parse_prefs(req);
+                *self.inner.prefs.lock().unwrap() = p;
+                let _ = std::fs::write(self.inner.data_dir.join("prefs.json"), prefs_json(&p).to_string());
+                self.inner.log(format!("prefs: {}", prefs_json(&p)));
+                Ok(prefs_json(&p))
+            }
             "set_name" => {
                 let mut n = self.inner.name.lock().unwrap();
                 if let Some(s) = req["name"].as_str() {
@@ -127,6 +201,20 @@ impl Node {
             }
             "send" => {
                 let p = &req["peer"];
+                let pin = unhex32(p["fp"].as_str().unwrap_or(""))?;
+                let files: Vec<PathBuf> = req["files"].as_array().ok_or_else(|| bad("files"))?
+                    .iter().filter_map(|f| f.as_str().map(PathBuf::from)).collect();
+                if files.is_empty() {
+                    return Err(bad("no files"));
+                }
+                if p["usb"].as_bool() == Some(true) {
+                    let id = p["id"].as_str().ok_or_else(|| bad("peer id"))?;
+                    if !self.inner.usb.lock().unwrap().contains_key(id) {
+                        return Err(bad("cable disconnected"));
+                    }
+                    let d = usb::dialer_for(&self.inner.usb, id);
+                    return Ok(json!({"id": self.send(Route::Usb(id.to_string(), d), pin, files)}));
+                }
                 // Every address the peer advertised; the first that answers is used.
                 let mut ips: Vec<IpAddr> = p["addrs"].as_array().map(|a| a.iter()
                     .filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default();
@@ -138,18 +226,14 @@ impl Node {
                     return Err(bad("peer address"));
                 }
                 let port = p["port"].as_u64().ok_or_else(|| bad("peer port"))? as u16;
-                let pin = unhex32(p["fp"].as_str().unwrap_or(""))?;
-                let files: Vec<PathBuf> = req["files"].as_array().ok_or_else(|| bad("files"))?
-                    .iter().filter_map(|f| f.as_str().map(PathBuf::from)).collect();
-                if files.is_empty() {
-                    return Err(bad("no files"));
-                }
-                Ok(json!({"id": self.send(ips.into_iter().map(|ip| SocketAddr::from((ip, port))).collect(), pin, files)}))
+                Ok(json!({"id": self.send(Route::Lan(ips.into_iter().map(|ip| SocketAddr::from((ip, port))).collect()), pin, files)}))
             }
             "respond" => {
                 let id = req["id"].as_u64().ok_or_else(|| bad("id"))?;
                 if let Some(tx) = self.inner.pending.lock().unwrap().remove(&id) {
-                    let _ = tx.send(req["accept"].as_bool().unwrap_or(false));
+                    let a = req["accept"].as_bool().unwrap_or(false);
+                    self.inner.log(format!("recv #{id}: user {}", if a { "accepted" } else { "declined" }));
+                    let _ = tx.send(a);
                 }
                 Ok(json!({}))
             }
@@ -163,6 +247,7 @@ impl Node {
                 } else if let Some(c) = self.inner.sends.lock().unwrap().get(&id) {
                     c.fire();
                 }
+                self.inner.log(format!("{} #{id}: user canceled", req["dir"].as_str().unwrap_or("send")));
                 Ok(json!({}))
             }
             other => Err(bad(format!("unknown command {other}"))),
@@ -170,15 +255,16 @@ impl Node {
         r.unwrap_or_else(|e| json!({"error": e.to_string()}))
     }
 
-    fn send(&self, addrs: Vec<SocketAddr>, pin: [u8; 32], files: Vec<PathBuf>) -> u64 {
+    fn send(&self, route: Route, pin: [u8; 32], files: Vec<PathBuf>) -> u64 {
         let id = self.inner.next_send.fetch_add(1, Relaxed);
         let cancel = Arc::new(send::Cancel::default());
         self.inner.sends.lock().unwrap().insert(id, cancel.clone());
         let inner = self.inner.clone();
         self.rt.spawn(async move {
-            let r = send_batch(&inner, id, addrs, pin, files, cancel.clone()).await;
+            let r = send_batch(&inner, id, route, pin, files, cancel.clone()).await;
             inner.sends.lock().unwrap().remove(&id);
             if let Err((state, e)) = r {
+                inner.log(format!("send #{id}: {state}: {e}"));
                 (inner.emit)(json!({"ev": "send", "id": id, "state": state, "error": e}));
             }
         });
@@ -186,11 +272,51 @@ impl Node {
     }
 }
 
+fn parse_prefs(v: &Value) -> (send::Transport, Option<i32>) {
+    let t = match v["transport"].as_str() {
+        Some("quic") => send::Transport::Quic,
+        Some("tcp") => send::Transport::Tcp,
+        _ => send::Transport::Auto,
+    };
+    let c = match v["compress"].as_str() {
+        Some("off") => Some(0),
+        _ => None,
+    };
+    (t, c)
+}
+
+fn prefs_json(p: &(send::Transport, Option<i32>)) -> Value {
+    let t = match p.0 { send::Transport::Quic => "quic", send::Transport::Tcp => "tcp", _ => "auto" };
+    json!({"transport": t, "compress": if p.1 == Some(0) { "off" } else { "auto" }})
+}
+
+fn mb(b: u64) -> String {
+    format!("{:.1} MB", b as f64 / 1e6)
+}
+
 impl Inner {
+    /// Diagnostics: kept in memory for the in-app view and appended to ferry-log.txt.
+    fn log(&self, msg: String) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let (s, ms) = (t.as_secs() % 86400, t.subsec_millis());
+        let line = format!("{:02}:{:02}:{:02}.{:03} {msg}", s / 3600, s / 60 % 60, s % 60, ms);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.log_path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+        let mut l = self.log.lock().unwrap();
+        l.push_back(line);
+        while l.len() > 400 {
+            l.pop_front();
+        }
+    }
+
     fn on_offer(self: &Arc<Self>, batch: Arc<recv::Batch>, tx: tokio::sync::oneshot::Sender<bool>) {
         let id = batch.id;
         self.pending.lock().unwrap().insert(id, tx);
         let files: Vec<Value> = batch.files.iter().map(|(n, s)| json!({"name": n, "size": s})).collect();
+        self.log(format!("recv #{id}: request from \"{}\": {} file(s), {}", batch.from["name"].as_str().unwrap_or("?"),
+            batch.files.len(), mb(batch.total())));
         (self.emit)(json!({"ev": "offer", "id": id, "from": batch.from, "files": files, "total": batch.total()}));
         let inner = self.clone();
         tokio::spawn(async move {
@@ -203,15 +329,18 @@ impl Inner {
                 }
                 if batch.canceled.load(Relaxed) {
                     inner.pending.lock().unwrap().remove(&id);
+                    inner.log(format!("recv #{id}: sender withdrew the request"));
                     (inner.emit)(json!({"ev": "offer_closed", "id": id}));
                     return;
                 }
             }
+            let t0 = Instant::now();
             // Accepted (or rejected): report progress until every file is saved.
             let (total, mut last, mut last_t) = (batch.total(), u64::MAX, Instant::now());
             loop {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if batch.canceled.load(Relaxed) {
+                    inner.log(format!("recv #{id}: canceled after {}", mb(batch.received())));
                     (inner.emit)(json!({"ev": "recv", "id": id, "state": "canceled", "bytes": batch.received(), "total": total}));
                     return;
                 }
@@ -220,6 +349,9 @@ impl Inner {
                 if saved.len() == batch.files.len() {
                     inner.server.retire(id);
                     let paths: Vec<String> = saved.iter().map(|p| p.display().to_string()).collect();
+                    let el = t0.elapsed().as_secs_f64();
+                    inner.log(format!("recv #{id}: done, {} in {el:.2}s = {:.1} MB/s (from accept, incl. waiting for the sender)",
+                        mb(total), total as f64 / 1e6 / el.max(1e-3)));
                     (inner.emit)(json!({"ev": "recv", "id": id, "state": "done", "bytes": total, "total": total, "paths": paths}));
                     return;
                 }
@@ -228,6 +360,7 @@ impl Inner {
                     (inner.emit)(json!({"ev": "recv", "id": id, "state": "receiving", "bytes": bytes, "total": total, "files_done": saved.len()}));
                 } else if last_t.elapsed() > Duration::from_secs(330) {
                     inner.server.cancel(id);
+                    inner.log(format!("recv #{id}: no data for 330s, giving up at {}", mb(bytes)));
                     (inner.emit)(json!({"ev": "recv", "id": id, "state": "failed", "bytes": bytes, "total": total, "error": "sender went away"}));
                     return;
                 }
@@ -251,8 +384,10 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(rd: &mut R, wr: &
 /// Ask the receiver's user. A peer may advertise several addresses (virtual adapters,
 /// VPNs, a second NIC): race QUIC handshakes to all of them, then TCP if UDP is blocked,
 /// and keep the first address that answers for the transfer itself.
-async fn offer(addrs: &[SocketAddr], cfg: &Arc<rustls::ClientConfig>, ep: &quinn::Endpoint, body: &[u8])
+async fn offer(addrs: &[SocketAddr], cfg: &Arc<rustls::ClientConfig>, ep: &quinn::Endpoint, body: &[u8], log: &(dyn Fn(String) + Sync))
     -> io::Result<(SocketAddr, [u8; 32])> {
+    let t0 = Instant::now();
+    let ms = || t0.elapsed().as_millis();
     let qcfg = quic::client_config(cfg.clone())?;
     let mut set = tokio::task::JoinSet::new();
     for &a in addrs {
@@ -262,6 +397,12 @@ async fn offer(addrs: &[SocketAddr], cfg: &Arc<rustls::ClientConfig>, ep: &quinn
     }
     let mut last = bad("no address answered");
     while let Some(r) = set.join_next().await {
+        match &r {
+            Ok((a, Ok(Ok(_)))) => log(format!("  QUIC {a}: handshake ok ({} ms)", ms())),
+            Ok((a, Ok(Err(e)))) => log(format!("  QUIC {a}: {e} ({} ms)", ms())),
+            Ok((a, Err(_))) => log(format!("  QUIC {a}: no answer within 2.5 s")),
+            Err(_) => {}
+        }
         if let Ok((a, Ok(Ok(conn)))) = r {
             set.abort_all();
             let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| bad(e.to_string()))?;
@@ -272,33 +413,64 @@ async fn offer(addrs: &[SocketAddr], cfg: &Arc<rustls::ClientConfig>, ep: &quinn
             last = bad(format!("{a}: {e}"));
         }
     }
+    log(format!("  QUIC failed on every address; trying TCP"));
     let mut set = tokio::task::JoinSet::new();
     for &a in addrs {
         let cfg = cfg.clone();
         set.spawn(async move {
-            let tcp = net::connect(a, &NetOpts { cc: None, mptcp: false }).await?;
+            let tcp = net::connect(a, &NetOpts { cc: None, mptcp: false }).await.map_err(|e| bad(format!("{a}: {e}")))?;
             let name = rustls::pki_types::ServerName::try_from("ferry-lan").unwrap();
-            let tls = tokio_rustls::TlsConnector::from(cfg).connect(name, tcp).await?;
+            let tls = tokio_rustls::TlsConnector::from(cfg).connect(name, tcp).await.map_err(|e| bad(format!("{a}: TLS {e}")))?;
             io::Result::Ok((a, tls))
         });
     }
     while let Some(r) = set.join_next().await {
         match r {
             Ok(Ok((a, tls))) => {
+                log(format!("  TCP {a}: connected ({} ms)", ms()));
                 set.abort_all();
                 let (mut rd, mut wr) = tokio::io::split(tls);
                 return exchange(&mut rd, &mut wr, body).await.map(|t| (a, t));
             }
-            Ok(Err(e)) => last = e,
+            Ok(Err(e)) => {
+                log(format!("  TCP {e} ({} ms)", ms()));
+                last = e;
+            }
             Err(_) => {}
         }
     }
     Err(bad(format!("could not reach the device ({last})")))
 }
 
+async fn tls_dial(d: &usb::Dialer, cfg: &Arc<rustls::ClientConfig>) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let tcp = tokio::time::timeout(Duration::from_secs(8), d()).await.map_err(|_| bad("cable dial timeout"))??;
+    let name = rustls::pki_types::ServerName::try_from("ferry-lan").unwrap();
+    tokio::time::timeout(Duration::from_secs(8), tokio_rustls::TlsConnector::from(cfg.clone()).connect(name, tcp)).await
+        .map_err(|_| bad("TLS timeout over the cable"))?.map_err(|e| bad(format!("TLS over the cable: {e}")))
+}
+
+async fn offer_usb(d: &usb::Dialer, cfg: &Arc<rustls::ClientConfig>, body: &[u8], log: &(dyn Fn(String) + Sync)) -> io::Result<[u8; 32]> {
+    let t0 = Instant::now();
+    let tls = tls_dial(d, cfg).await.map_err(|e| bad(format!("could not reach the device over the cable ({e})")))?;
+    log(format!("  cable: connected ({} ms)", t0.elapsed().as_millis()));
+    let (mut rd, mut wr) = tokio::io::split(tls);
+    exchange(&mut rd, &mut wr, body).await
+}
+
 /// Best effort: tell the receiver this batch is off, so its UI does not wait.
-async fn notify_cancel(addr: SocketAddr, cfg: &Arc<rustls::ClientConfig>, ep: &quinn::Endpoint, token: [u8; 32]) {
+async fn notify_cancel(route: &Route, addr: SocketAddr, cfg: &Arc<rustls::ClientConfig>, ep: &quinn::Endpoint, token: [u8; 32]) {
     let f = frame(CANCEL, &token);
+    if let Route::Usb(_, d) = route {
+        let job = async {
+            let mut tls = tls_dial(d, cfg).await?;
+            tls.write_all(&f).await?;
+            tls.flush().await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            io::Result::Ok(())
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(3), job).await;
+        return;
+    }
     let job = async {
         if let Ok(c) = ep.connect_with(quic::client_config(cfg.clone())?, addr, "ferry-lan") {
             if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_millis(1500), c).await {
@@ -321,7 +493,7 @@ async fn notify_cancel(addr: SocketAddr, cfg: &Arc<rustls::ClientConfig>, ep: &q
     let _ = tokio::time::timeout(Duration::from_secs(3), job).await;
 }
 
-async fn send_batch(inner: &Arc<Inner>, id: u64, addrs: Vec<SocketAddr>, pin: [u8; 32], files: Vec<PathBuf>, cancel: Arc<send::Cancel>)
+async fn send_batch(inner: &Arc<Inner>, id: u64, route: Route, pin: [u8; 32], files: Vec<PathBuf>, cancel: Arc<send::Cancel>)
     -> Result<(), (&'static str, String)> {
     let fail = |e: io::Error| ("failed", e.to_string());
     let mut list = Vec::new();
@@ -338,17 +510,30 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, addrs: Vec<SocketAddr>, pin: [u
     let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut sec);
     let ep = quic::endpoint((IpAddr::from([0u8, 0, 0, 0]), 0).into(), None, &sec).map_err(fail)?;
     let (me, kind) = inner.name.lock().unwrap().clone();
+    inner.log(format!("send #{id}: {} file(s), {} -> {}", list.len(), mb(total), route.label()));
     let body = json!({"name": me, "kind": kind, "files": list.iter().map(|f| json!({"name": f.1, "size": f.2})).collect::<Vec<_>>()}).to_string();
+    let logf = |l: String| inner.log(l);
     let (addr, token) = tokio::select! {
-        r = offer(&addrs, &cfg, &ep, body.as_bytes()) => match r {
+        r = async {
+            match &route {
+                Route::Lan(addrs) => offer(addrs, &cfg, &ep, body.as_bytes(), &logf).await,
+                // Placeholder address: the cable dialer ignores it.
+                Route::Usb(_, d) => offer_usb(d, &cfg, body.as_bytes(), &logf).await.map(|t| (SocketAddr::from(([127, 0, 0, 1], 1)), t)),
+            }
+        } => match r {
             Ok(t) => t,
             Err(e) if e.to_string().contains("rejected") => return Err(("rejected", e.to_string())),
             Err(e) => return Err(fail(e)),
         },
         _ = cancel.wait() => return Err(("canceled", "canceled".into())),
     };
+    let cable = match &route { Route::Usb(_, d) => Some(d.clone()), _ => None };
+    inner.log(format!("send #{id}: accepted, using {}", if cable.is_some() { "the cable".to_string() } else { addr.to_string() }));
+    let (pref_t, pref_c) = *inner.prefs.lock().unwrap();
     let cc = net::cc_available("bbr");
     let mut done = 0u64;
+    let t_all = Instant::now();
+    let mut per_file = Vec::new();
     for (k, (path, _, size)) in list.into_iter().enumerate() {
         let progress = Arc::new(AtomicU64::new(0));
         let reporter = {
@@ -362,17 +547,34 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, addrs: Vec<SocketAddr>, pin: [u
             })
         };
         let opts = send::Opts {
-            addr, token, lanes: if cc { 1 } else { 6 }, lanes_max: 8, auto: true, patience: Duration::from_secs(300),
-            net: NetOpts { cc: cc.then(|| "bbr".to_string()), mptcp: false }, endgame: true,
-            transport: send::Transport::Auto, compress: None, progress: Some(progress), cancel: Some(cancel.clone()),
+            // Cable: no loss, but each usbmux tunnel has its own small window, and the lane
+            // scaler needs Linux TCP_INFO (absent on Windows and iOS), so open 8 at once.
+            addr, token, lanes: if cable.is_some() { 8 } else if cc { 1 } else { 6 }, lanes_max: 8, auto: cable.is_none(),
+            patience: Duration::from_secs(300),
+            net: NetOpts { cc: (cc && cable.is_none()).then(|| "bbr".to_string()), mptcp: false }, endgame: true,
+            transport: if cable.is_some() { send::Transport::Tcp } else { pref_t }, compress: pref_c,
+            progress: Some(progress), cancel: Some(cancel.clone()), dial: cable.clone(),
         };
         let qc = quic::client_config(cfg.clone()).map_err(fail)?;
         let r = send::run(path, cfg.clone(), Some((ep.clone(), qc)), opts).await;
         reporter.abort();
         match r {
-            Ok(_) => done += size,
+            Ok(v) => {
+                done += size;
+                let q = &v["quic"];
+                let quic = if q.is_object() {
+                    format!(" | QUIC rtt {:.1} ms (min {:.1}), lost {}/{} pkts, cwnd {} KB, mtu {}",
+                        q["rtt_ms"].as_f64().unwrap_or(0.0), q["min_rtt_ms"].as_f64().unwrap_or(0.0),
+                        q["lost_packets"], q["sent_packets"], q["cwnd"].as_u64().unwrap_or(0) / 1024, q["mtu"])
+                } else { String::new() };
+                inner.log(format!("send #{id}: file {}/{}: {} in {:.2}s = {:.1} MB/s via {} ({}), on wire {} ({} zstd chunks), reconnects {}, resent {}{quic}",
+                    k + 1, files.len(), mb(size), v["elapsed_s"].as_f64().unwrap_or(0.0), v["file_MBps"].as_f64().unwrap_or(0.0),
+                    v["transport"].as_str().unwrap_or("?"), v["cc"].as_str().unwrap_or("?"), mb(v["wire_bytes"].as_u64().unwrap_or(0)),
+                    v["zstd_chunks"], v["reconnects"], v["resent_chunks"]));
+                per_file.push(v);
+            }
             Err(_) if cancel.is_set() => {
-                notify_cancel(addr, &cfg, &ep, token).await;
+                notify_cancel(&route, addr, &cfg, &ep, token).await;
                 return Err(("canceled", "canceled".into()));
             }
             Err(e) => {
@@ -382,6 +584,9 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, addrs: Vec<SocketAddr>, pin: [u
             }
         }
     }
-    (inner.emit)(json!({"ev": "send", "id": id, "state": "done", "bytes": total, "total": total}));
+    let el = t_all.elapsed().as_secs_f64();
+    inner.log(format!("send #{id}: done, {} in {el:.2}s = {:.1} MB/s overall", mb(total), total as f64 / 1e6 / el.max(1e-3)));
+    (inner.emit)(json!({"ev": "send", "id": id, "state": "done", "bytes": total, "total": total,
+        "stats": {"addr": if cable.is_some() { "usb".to_string() } else { addr.to_string() }, "elapsed_s": el, "files": per_file}}));
     Ok(())
 }

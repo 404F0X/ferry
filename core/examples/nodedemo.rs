@@ -1,5 +1,5 @@
 //! Test harness: a Node driven by JSON lines on stdin, events as JSON lines on stdout.
-//! usage: nodedemo NAME DATA_DIR OUT_DIR [PORT]
+//! usage: nodedemo NAME DATA_DIR OUT_DIR [PORT] [USB_ROLE host|device]
 use ferry_core::node::{Node, NodeConfig};
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ fn main() {
     let cfg = NodeConfig {
         name: a[1].clone(), kind: "desktop".into(), data_dir: a[2].clone().into(), out_dir: a[3].clone().into(),
         port: a.get(4).and_then(|p| p.parse().ok()).unwrap_or(0),
+        usb: a.get(5).cloned().unwrap_or_default(),
     };
     let out = Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let o2 = out.clone();

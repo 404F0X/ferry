@@ -150,7 +150,7 @@ fn main() {
                 };
                 let out = send::run(src, ccfg, quic, send::Opts {
                     addr: (host, port).into(), token, lanes, lanes_max: 8, auto, patience: Duration::from_secs(patience),
-                    net, endgame: !a.flag("--no-endgame"), transport, compress, progress: None, cancel: None,
+                    net, endgame: !a.flag("--no-endgame"), transport, compress, progress: None, cancel: None, dial: None,
                 }).await?;
                 println!("{out}");
                 Ok(())

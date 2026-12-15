@@ -62,12 +62,28 @@ iPadOS 17.6.1 装不了 TrollStore（它只支持到 17.0），所以用免费 A
 - Windows 防火墙没有放行"专用网络"；
 - Windows 把当前网络标记成了"公用网络"：设置 › 网络 › 属性 › 改为"专用"。
 
+## 五、数据线直连（iPad ↔ Windows）
+
+用 USB‑C 线把 iPad 插到电脑上，两边都打开 Ferry，iPad 会出现在设备里，头像右下角有一个蓝色的 **USB** 标记。
+这时传输完全走数据线，不经过 Wi‑Fi：没有 Wi‑Fi、学校网络隔离设备、防火墙拦截，都不影响它。
+
+需要的条件：
+- Windows 上装了苹果的设备驱动（装过 iTunes 或"Apple 设备"App 就有；装 Sideloadly 时你已经装过了）。它提供 `Apple Mobile Device Service`，Ferry 通过它和 iPad 通信；
+- iPad 插上后点过"信任这台电脑"（用 Sideloadly 装 App 时已经信任过）；
+- iPad 上的 Ferry 要在前台。
+
+同一台 iPad 如果在 Wi‑Fi 和数据线上都能看到，只显示数据线那一个。传输中拔掉线再插回去，会从断点继续。
+
+查看速度：齿轮 › 诊断信息，每个文件一行，里面会写 `via tcp`，开头一行是 `-> cable (usb-…)`。
+线的规格决定上限：USB 2.0 的线（很多随机附带的充电线）大约 30–40 MB/s，USB 3 及以上的线才能更快。
+
 ## 本机开发与测试
 
 ```sh
 cargo build --release -p ferry_core --bins --examples
 sudo python3 -B lab/test_ferry5.py       # 13 项传输/续传/断网测试（需要 root）
-sudo python3 -B lab/test_node.py         # 6 项双端测试：接受/拒绝/多文件/双向取消/撤回/错误指纹
+sudo python3 -B lab/test_node.py         # 8 项双端测试：接受/拒绝/多文件/双向取消/撤回/错误指纹/多地址/进度平滑
+sudo python3 -B lab/test_usb.py          # 7 项数据线测试（假 usbmuxd）：双向、拒绝、取消、拔线再插续传、线不在时报错
 # Linux 上运行桌面端（需要 libwebkit2gtk-4.1-dev）：
 cargo run -p ferry_desktop
 ```
@@ -75,7 +91,7 @@ cargo run -p ferry_desktop
 ## 已验证 / 未验证
 
 **已验证（在这次的 Linux 沙箱里）**：
-- 核心库的 13 + 6 项自动化测试；
+- 核心库的 13 + 8 + 7 项自动化测试；数据线部分用一个按真实协议实现的假 usbmuxd 测试，两个方向都跑满了模拟线路（400 Mbit/s 时约 47 MB/s）；
 - 桌面端在 Linux 上真实运行：两个实例经 veth 互相发现，用模拟点击完整走完"选文件 → 点设备 → 对方弹窗接受 → 传完、文件一致"；
 - 界面在 Chrome 里的浅色/深色、多设备、设置面板截图检查；
 - 核心库和桌面端能针对 Windows 目标完成编译检查。
@@ -84,10 +100,12 @@ cargo run -p ferry_desktop
 - iPad 端：这台机器没有 macOS，Swift 代码没有编译过，**第一次跑 Actions 时 iPad 任务有可能报错**，把日志贴给我；
 - Windows 真机运行；
 - iPad 和 Windows 之间真实的 Bonjour 互通；
-- 真实 Wi‑Fi 下的速度。
+- 真实 Wi‑Fi 下的速度；
+- 数据线模式在真实的 iPad + Windows 上的表现（协议按苹果 usbmuxd 的格式实现，但没有真机验证过）。
 
 ## 安全边界
 
 - 指纹来自局域网广播，没有带外核对。同网段的攻击者可以冒充一台设备，但对方仍然要在"接受"面板里点确认，才可能收到你的文件。
 - 接收端只接受请求里列出的文件（名字和大小都要对得上）；不会覆盖已有文件，重名时自动改成"名字 (1)"。
+- 数据线模式：iPad 上的中转端口只监听本机回环地址，Wi‑Fi 上的其他设备连不到；每条隧道里仍然是 TLS 1.3 加指纹校验，和 Wi‑Fi 模式一样。
 - 解压缩有长度上限，不怕解压炸弹；每一块都按发送方给出的 BLAKE3 校验。

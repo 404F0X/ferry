@@ -19,6 +19,8 @@
       setName: (name) => T.core.invoke('set_name', { name }),
       openFolder: () => T.core.invoke('open_downloads'),
       openFile: (path) => T.core.invoke('reveal', { path }),
+      openLog: () => T.core.invoke('open_log'),
+      call,
     };
   }
 
@@ -37,6 +39,7 @@
       openFile: () => post({ op: 'open_folder' }),
       haptic: (k) => post({ op: 'haptic', kind: k }),
       openSettings: () => post({ op: 'open_settings' }),
+      call: (req) => post({ op: 'call', req }),
     };
   }
 
@@ -76,6 +79,8 @@
       respond: (id, accept) => { if (accept) timers['r' + id] = run(id, 1.18e9, 96e6, 'recv'); return Promise.resolve({}); },
       cancel: (id) => { clearTimeout(timers[id]); clearInterval(timers[id]); clearInterval(timers['r' + id]); return Promise.resolve({}); },
       setName: () => Promise.resolve({}),
+      call: (req) => Promise.resolve(req.cmd === 'diag' ? { text: '12:00:00.000 start: ferry 0.6.0 (mock)\n12:00:05.120 send #1: 3 file(s), 248.2 MB -> 10.0.0.3:1' }
+        : req.cmd === 'get_prefs' || req.cmd === 'set_prefs' ? { transport: req.transport || 'auto', compress: req.compress || 'auto' } : {}),
       simulateIncoming: () => emit({ ev: 'offer', id: 99, from: { name: 'Ray 的 iPad', kind: 'tablet' }, total: 1.18e9,
         files: [{ name: 'lecture_09.mp4', size: 1.1e9 }, { name: 'notes.pdf', size: 84e6 }] }),
     };
