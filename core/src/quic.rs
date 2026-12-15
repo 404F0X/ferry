@@ -11,9 +11,78 @@ use std::time::Duration;
 /// Concurrent chunk streams; also bounds receiver memory to about this many MiB.
 pub const STREAMS: u32 = 64;
 
+/// Congestion controller for QUIC sends (Settings, for A/B tests on a real network).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Cc {
+    /// FerryCC v2: with the Wi-Fi ACK aggregation allowance.
+    #[default]
+    Ferry,
+    /// FerryCC v1: the original, without it.
+    Ferry1,
+    /// quinn's BBR (ported from Chromium QUIC; also models ACK aggregation).
+    Bbr,
+    /// quinn's CUBIC: loss-based, what the OS uses for TCP.
+    Cubic,
+}
+
+impl Cc {
+    pub fn parse(s: Option<&str>) -> Cc {
+        match s {
+            Some("ferry1") => Cc::Ferry1,
+            Some("bbr") => Cc::Bbr,
+            Some("cubic") => Cc::Cubic,
+            _ => Cc::Ferry,
+        }
+    }
+    /// Settings value ("auto" is the default controller).
+    pub fn pref(self) -> &'static str {
+        match self { Cc::Ferry => "auto", Cc::Ferry1 => "ferry1", Cc::Bbr => "bbr", Cc::Cubic => "cubic" }
+    }
+    /// Name in logs and results.
+    pub fn label(self) -> &'static str {
+        match self { Cc::Ferry => "ferrycc2", Cc::Ferry1 => "ferrycc1", Cc::Bbr => "bbr", Cc::Cubic => "cubic" }
+    }
+}
+
+/// How a QUIC sender drives the path.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Tune {
+    pub cc: Cc,
+    /// Ask the receiver to ACK every SPARSE_ACK_PACKETS packets instead of every 2nd: on Wi-Fi
+    /// each ACK is a frame competing with the data for the same air.
+    pub sparse_ack: bool,
+}
+
+const SPARSE_ACK_PACKETS: u32 = 10;
+
 pub fn transport() -> Arc<TransportConfig> {
+    transport_tuned(Tune::default())
+}
+
+pub fn transport_tuned(tune: Tune) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
-    t.congestion_controller_factory(Arc::new(FerryCcConfig::default()));
+    const IW: u64 = 128 * 1024;
+    match tune.cc {
+        Cc::Ferry => t.congestion_controller_factory(Arc::new(FerryCcConfig { initial_window: IW, aggregation: true })),
+        Cc::Ferry1 => t.congestion_controller_factory(Arc::new(FerryCcConfig { initial_window: IW, aggregation: false })),
+        Cc::Bbr => {
+            let mut c = quinn::congestion::BbrConfig::default();
+            c.initial_window(IW);
+            t.congestion_controller_factory(Arc::new(c))
+        }
+        Cc::Cubic => {
+            let mut c = quinn::congestion::CubicConfig::default();
+            c.initial_window(IW);
+            t.congestion_controller_factory(Arc::new(c))
+        }
+    };
+    if tune.sparse_ack {
+        let mut a = quinn::AckFrequencyConfig::default();
+        // Threshold n = ACK after more than n ack-eliciting packets; the timer bounds the wait.
+        a.ack_eliciting_threshold(VarInt::from_u32(SPARSE_ACK_PACKETS - 1));
+        a.max_ack_delay(Some(Duration::from_millis(2)));
+        t.ack_frequency_config(Some(a));
+    }
     // A 1 MiB chunk per stream keeps every stream far below quinn's 1024-gap
     // reassembly limit, and a lost packet only stalls its own chunk.
     t.max_concurrent_uni_streams(VarInt::from_u32(STREAMS));
@@ -60,8 +129,12 @@ pub fn server_config(tls: Arc<rustls::ServerConfig>) -> io::Result<quinn::Server
 }
 
 pub fn client_config(tls: Arc<rustls::ClientConfig>) -> io::Result<quinn::ClientConfig> {
+    client_config_tuned(tls, Tune::default())
+}
+
+pub fn client_config_tuned(tls: Arc<rustls::ClientConfig>, tune: Tune) -> io::Result<quinn::ClientConfig> {
     let q = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| bad(e.to_string()))?;
     let mut c = quinn::ClientConfig::new(Arc::new(q));
-    c.transport_config(transport());
+    c.transport_config(transport_tuned(tune));
     Ok(c)
 }

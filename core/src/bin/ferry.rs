@@ -12,7 +12,8 @@ fn usage() -> ! {
                  [--bind 0.0.0.0] [--port 7945] [--quota-gib 64] [--verify-disk] [--once] [--mptcp]
   ferry5 send    --invite invite.json --host IP [--port 7945] [--lanes auto|1..16]
                  [--transport auto|quic|tcp|hybrid] [--compress auto|off|1..19]
-                 [--cc auto|bbr|cubic|system] [--mptcp] [--no-endgame] [--trace] [--patience-s 300] FILE");
+                 [--cc auto|bbr|cubic|system] [--quic-cc auto|ferry1|bbr|cubic] [--sparse-ack]
+                 [--mptcp] [--no-endgame] [--trace] [--patience-s 300] FILE");
     std::process::exit(2)
 }
 
@@ -144,13 +145,15 @@ fn main() {
                     Some("off") => Some(0),
                     Some(x) => Some(x.parse::<i32>().ok().filter(|l| (1..=19).contains(l)).ok_or_else(|| bad("compress"))?),
                 };
+                let tune = quic::Tune { cc: quic::Cc::parse(a.val("--quic-cc").as_deref()), sparse_ack: a.flag("--sparse-ack") };
                 let quic = if transport == send::Transport::Tcp { None } else {
                     let bind: std::net::SocketAddr = if host.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-                    Some((quic::endpoint(bind, None, &token)?, quic::client_config(ccfg.clone())?))
+                    Some((quic::endpoint(bind, None, &token)?, quic::client_config_tuned(ccfg.clone(), tune)?))
                 };
                 let out = send::run(src, ccfg, quic, send::Opts {
                     addr: (host, port).into(), token, lanes, lanes_max: 8, auto, patience: Duration::from_secs(patience),
                     net, endgame: !a.flag("--no-endgame"), transport, compress, progress: None, cancel: None, dial: None,
+                    quic_cc: tune.cc.label(),
                     trace: a.flag("--trace").then(|| std::sync::Arc::new(|l: String| eprintln!("{l}")) as std::sync::Arc<dyn Fn(String) + Send + Sync>),
                 }).await?;
                 println!("{out}");

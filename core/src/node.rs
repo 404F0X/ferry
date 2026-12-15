@@ -55,8 +55,8 @@ struct Inner {
     next_send: AtomicU64,
     log: Mutex<std::collections::VecDeque<String>>,
     log_path: PathBuf,
-    /// (transport, compression) chosen in Settings, for A/B testing on a real network.
-    prefs: Mutex<(send::Transport, Option<i32>)>,
+    /// Transport knobs chosen in Settings, for A/B testing on a real network.
+    prefs: Mutex<Prefs>,
     data_dir: PathBuf,
     usb: usb::Registry,
 }
@@ -128,7 +128,7 @@ impl Node {
             let _ = std::fs::rename(&log_path, cfg.data_dir.join("ferry-log.old.txt"));
         }
         let prefs = std::fs::read_to_string(cfg.data_dir.join("prefs.json")).ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| parse_prefs(&v)).unwrap_or((send::Transport::Auto, None));
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| parse_prefs(&v)).unwrap_or_default();
         let inner = Arc::new(Inner {
             name: Mutex::new((cfg.name, cfg.kind)), fp, server, emit,
             pending: Default::default(), sends: Default::default(), next_send: AtomicU64::new(1),
@@ -272,22 +272,33 @@ impl Node {
     }
 }
 
-fn parse_prefs(v: &Value) -> (send::Transport, Option<i32>) {
-    let t = match v["transport"].as_str() {
+#[derive(Clone, Copy, Debug, Default)]
+struct Prefs {
+    transport: send::Transport,
+    /// None = adaptive; Some(0) = off.
+    compress: Option<i32>,
+    /// QUIC congestion controller and ACK frequency.
+    quic: quic::Tune,
+}
+
+fn parse_prefs(v: &Value) -> Prefs {
+    let transport = match v["transport"].as_str() {
         Some("quic") => send::Transport::Quic,
         Some("tcp") => send::Transport::Tcp,
         _ => send::Transport::Auto,
     };
-    let c = match v["compress"].as_str() {
+    let compress = match v["compress"].as_str() {
         Some("off") => Some(0),
         _ => None,
     };
-    (t, c)
+    let quic = quic::Tune { cc: quic::Cc::parse(v["cc"].as_str()), sparse_ack: v["ack"].as_str() == Some("sparse") };
+    Prefs { transport, compress, quic }
 }
 
-fn prefs_json(p: &(send::Transport, Option<i32>)) -> Value {
-    let t = match p.0 { send::Transport::Quic => "quic", send::Transport::Tcp => "tcp", _ => "auto" };
-    json!({"transport": t, "compress": if p.1 == Some(0) { "off" } else { "auto" }})
+fn prefs_json(p: &Prefs) -> Value {
+    let t = match p.transport { send::Transport::Quic => "quic", send::Transport::Tcp => "tcp", _ => "auto" };
+    json!({"transport": t, "compress": if p.compress == Some(0) { "off" } else { "auto" },
+        "cc": p.quic.cc.pref(), "ack": if p.quic.sparse_ack { "sparse" } else { "auto" }})
 }
 
 fn mb(b: u64) -> String {
@@ -529,7 +540,8 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, route: Route, pin: [u8; 32], fi
     };
     let cable = match &route { Route::Usb(_, d) => Some(d.clone()), _ => None };
     inner.log(format!("send #{id}: accepted, using {}", if cable.is_some() { "the cable".to_string() } else { addr.to_string() }));
-    let (pref_t, pref_c) = *inner.prefs.lock().unwrap();
+    let prefs = *inner.prefs.lock().unwrap();
+    let (pref_t, pref_c) = (prefs.transport, prefs.compress);
     let cc = net::cc_available("bbr");
     let mut done = 0u64;
     let t_all = Instant::now();
@@ -557,12 +569,13 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, route: Route, pin: [u8; 32], fi
             endgame: cable.is_none(),
             transport: if cable.is_some() { send::Transport::Tcp } else { pref_t }, compress: pref_c,
             progress: Some(progress), cancel: Some(cancel.clone()), dial: cable.clone(),
+            quic_cc: prefs.quic.cc.label(),
             trace: Some({
                 let (inner, n) = (inner.clone(), files.len());
                 Arc::new(move |l: String| inner.log(format!("send #{id}: file {}/{n} {l}", k + 1)))
             }),
         };
-        let qc = quic::client_config(cfg.clone()).map_err(fail)?;
+        let qc = quic::client_config_tuned(cfg.clone(), prefs.quic).map_err(fail)?;
         let r = send::run(path, cfg.clone(), Some((ep.clone(), qc)), opts).await;
         reporter.abort();
         match r {

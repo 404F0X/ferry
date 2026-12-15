@@ -326,7 +326,11 @@
         <div style="margin-bottom:8px">传输方式（排查速度问题时可以手动切换）</div>
         <div class="seg" data-k="transport"><button data-v="auto">自动</button><button data-v="quic">QUIC</button><button data-v="tcp">TCP</button></div>
         <div style="margin:12px 0 8px">压缩</div>
-        <div class="seg" data-k="compress"><button data-v="auto">自动</button><button data-v="off">关闭</button></div></div>
+        <div class="seg" data-k="compress"><button data-v="auto">自动</button><button data-v="off">关闭</button></div>
+        <div style="margin:12px 0 8px">QUIC 拥塞控制</div>
+        <div class="seg" data-k="cc"><button data-v="auto">Ferry v2</button><button data-v="ferry1">v1</button><button data-v="bbr">BBR</button><button data-v="cubic">Cubic</button></div>
+        <div style="margin:12px 0 8px">QUIC 确认（ACK）</div>
+        <div class="seg" data-k="ack"><button data-v="auto">正常</button><button data-v="sparse">稀疏</button></div></div>
       <button data-a="diag" class="cell row" style="justify-content:space-between;font-size:17px;padding:13px 16px"><span>诊断信息</span><span style="color:var(--muted)">›</span></button>
       <div style="align-self:stretch;display:flex;gap:12px;margin-top:20px"><button data-a="ok" class="pill" style="background:var(--accent);color:#FFFFFF">完成</button></div>`);
     const paint = (p) => sheet.querySelectorAll('.seg').forEach((g) => g.querySelectorAll('button').forEach((b) => b.classList.toggle('on', p[g.dataset.k] === b.dataset.v)));

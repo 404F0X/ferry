@@ -35,6 +35,8 @@ pub struct Opts {
     pub dial: Option<crate::usb::Dialer>,
     /// Called once a second with a one-line snapshot of the transfer (diagnostics log).
     pub trace: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    /// Congestion controller name for results ("ferrycc2", "bbr", ...); QUIC only.
+    pub quic_cc: &'static str,
 }
 
 /// Abort a transfer from another task (user pressed "cancel").
@@ -65,8 +67,9 @@ impl Cancel {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Transport {
+    #[default]
     Auto,
     Quic,
     Tcp,
@@ -906,7 +909,7 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
     let st = &s.stats;
     Ok(serde_json::json!({
         "job": hex(&sh.job), "root": hex(&r), "size": sh.desc.size, "lanes": sh.opts.lanes, "lanes_final": sh.opts.lanes as usize + added.len(), "lanes_added_at_s": added,
-        "cc": if quic_mode && !hybrid { "ferrycc".to_string() } else { s.cc.clone() }, "transport": transport, "wire_bytes": st.wire_bytes, "zstd_chunks": st.zstd_chunks,
+        "cc": if quic_mode && !hybrid { sh.opts.quic_cc.to_string() } else { s.cc.clone() }, "transport": transport, "wire_bytes": st.wire_bytes, "zstd_chunks": st.zstd_chunks,
         "compression": sh.opts.compress.map_or("auto".to_string(), |l| l.to_string()), "levels": levels, "mptcp": sh.opts.net.mptcp, "elapsed_s": el,
         "file_MBps": sh.desc.size as f64 / 1e6 / el,
         "data_bytes": st.data_bytes, "dup_bytes": st.dup_bytes, "resent_chunks": st.resent_chunks,
@@ -962,12 +965,17 @@ fn trace_line(sh: &Shared, dt: f64, b: &mut TraceBase, q: &mut QuicBase) -> Stri
         let p = c.stats().path;
         let (acks, limited, heavy) = (PROBE.acks.load(Relaxed), PROBE.limited.load(Relaxed), PROBE.heavy_loss.load(Relaxed));
         let da = acks.saturating_sub(q.acks);
-        let lim_pct = if da > 0 { limited.saturating_sub(q.limited) as f64 * 100.0 / da as f64 } else { 0.0 };
-        line += &format!(
-            " | quic rtt {:.1} ms, lost +{}/{} pkts, cwnd {} KB | ferrycc rate {:.1} MB/s, min_rtt {:.1} ms, window {} KB, in flight {} KB, window-limited {lim_pct:.0}%, heavy-loss rounds +{}{}",
-            p.rtt.as_secs_f64() * 1e3, p.lost_packets.saturating_sub(q.lost), p.sent_packets.saturating_sub(q.sent), p.cwnd / 1024,
-            PROBE.rate.load(Relaxed) as f64 / 1e6, PROBE.min_rtt_us.load(Relaxed) as f64 / 1e3, PROBE.window.load(Relaxed) / 1024,
-            PROBE.in_flight.load(Relaxed) / 1024, heavy.saturating_sub(q.heavy), if PROBE.startup.load(Relaxed) { ", startup" } else { "" });
+        line += &format!(" | quic rtt {:.1} ms, lost +{}/{} pkts, cwnd {} KB",
+            p.rtt.as_secs_f64() * 1e3, p.lost_packets.saturating_sub(q.lost), p.sent_packets.saturating_sub(q.sent), p.cwnd / 1024);
+        // FerryCC's own view; absent when another controller (bbr, cubic) is driving.
+        if da > 0 {
+            let lim_pct = limited.saturating_sub(q.limited) as f64 * 100.0 / da as f64;
+            line += &format!(
+                " | {} rate {:.1} MB/s, min_rtt {:.1} ms, window {} KB (aggregation +{} KB), in flight {} KB, window-limited {lim_pct:.0}%, heavy-loss rounds +{}{}",
+                sh.opts.quic_cc, PROBE.rate.load(Relaxed) as f64 / 1e6, PROBE.min_rtt_us.load(Relaxed) as f64 / 1e3,
+                PROBE.window.load(Relaxed) / 1024, PROBE.extra.load(Relaxed) / 1024, PROBE.in_flight.load(Relaxed) / 1024,
+                heavy.saturating_sub(q.heavy), if PROBE.startup.load(Relaxed) { ", startup" } else { "" });
+        }
         *q = QuicBase { lost: p.lost_packets, sent: p.sent_packets, acks, limited, heavy };
     }
     line
