@@ -1,6 +1,6 @@
 //! QUIC transport: user-space congestion control (FerryCC) that works the same on
 //! Windows, iOS, Android and Linux, where apps cannot pick TCP's controller.
-use crate::cc::FerryCcConfig;
+use crate::cc::{FerryCcConfig, Version};
 use crate::proto::bad;
 use quinn::{TransportConfig, VarInt};
 use std::io;
@@ -14,10 +14,12 @@ pub const STREAMS: u32 = 64;
 /// Congestion controller for QUIC sends (Settings, for A/B tests on a real network).
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Cc {
-    /// FerryCC v2: with the Wi-Fi ACK aggregation allowance.
+    /// FerryCC v3: send-bounded rate samples + capped ACK aggregation allowance.
     #[default]
     Ferry,
-    /// FerryCC v1: the original, without it.
+    /// FerryCC v2: aggregation allowance, ACK-interval rate samples (overshoots on Wi-Fi).
+    Ferry2,
+    /// FerryCC v1: the original, no allowance (starves on Wi-Fi).
     Ferry1,
     /// quinn's BBR (ported from Chromium QUIC; also models ACK aggregation).
     Bbr,
@@ -29,6 +31,7 @@ impl Cc {
     pub fn parse(s: Option<&str>) -> Cc {
         match s {
             Some("ferry1") => Cc::Ferry1,
+            Some("ferry2") => Cc::Ferry2,
             Some("bbr") => Cc::Bbr,
             Some("cubic") => Cc::Cubic,
             _ => Cc::Ferry,
@@ -36,11 +39,11 @@ impl Cc {
     }
     /// Settings value ("auto" is the default controller).
     pub fn pref(self) -> &'static str {
-        match self { Cc::Ferry => "auto", Cc::Ferry1 => "ferry1", Cc::Bbr => "bbr", Cc::Cubic => "cubic" }
+        match self { Cc::Ferry => "auto", Cc::Ferry2 => "ferry2", Cc::Ferry1 => "ferry1", Cc::Bbr => "bbr", Cc::Cubic => "cubic" }
     }
     /// Name in logs and results.
     pub fn label(self) -> &'static str {
-        match self { Cc::Ferry => "ferrycc2", Cc::Ferry1 => "ferrycc1", Cc::Bbr => "bbr", Cc::Cubic => "cubic" }
+        match self { Cc::Ferry => "ferrycc3", Cc::Ferry2 => "ferrycc2", Cc::Ferry1 => "ferrycc1", Cc::Bbr => "bbr", Cc::Cubic => "cubic" }
     }
 }
 
@@ -63,8 +66,9 @@ pub fn transport_tuned(tune: Tune) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     const IW: u64 = 128 * 1024;
     match tune.cc {
-        Cc::Ferry => t.congestion_controller_factory(Arc::new(FerryCcConfig { initial_window: IW, aggregation: true })),
-        Cc::Ferry1 => t.congestion_controller_factory(Arc::new(FerryCcConfig { initial_window: IW, aggregation: false })),
+        Cc::Ferry => t.congestion_controller_factory(Arc::new(FerryCcConfig { initial_window: IW, version: Version::V3 })),
+        Cc::Ferry2 => t.congestion_controller_factory(Arc::new(FerryCcConfig { initial_window: IW, version: Version::V2 })),
+        Cc::Ferry1 => t.congestion_controller_factory(Arc::new(FerryCcConfig { initial_window: IW, version: Version::V1 })),
         Cc::Bbr => {
             let mut c = quinn::congestion::BbrConfig::default();
             c.initial_window(IW);

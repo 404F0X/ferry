@@ -328,7 +328,7 @@
         <div style="margin:12px 0 8px">压缩</div>
         <div class="seg" data-k="compress"><button data-v="auto">自动</button><button data-v="off">关闭</button></div>
         <div style="margin:12px 0 8px">QUIC 拥塞控制</div>
-        <div class="seg" data-k="cc"><button data-v="auto">Ferry v2</button><button data-v="ferry1">v1</button><button data-v="bbr">BBR</button><button data-v="cubic">Cubic</button></div>
+        <div class="seg" data-k="cc"><button data-v="auto">Ferry v3</button><button data-v="ferry2">v2</button><button data-v="bbr">BBR</button><button data-v="cubic">Cubic</button></div>
         <div style="margin:12px 0 8px">QUIC 确认（ACK）</div>
         <div class="seg" data-k="ack"><button data-v="auto">正常</button><button data-v="sparse">稀疏</button></div></div>
       <button data-a="diag" class="cell row" style="justify-content:space-between;font-size:17px;padding:13px 16px"><span>诊断信息</span><span style="color:var(--muted)">›</span></button>
