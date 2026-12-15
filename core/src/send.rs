@@ -33,6 +33,8 @@ pub struct Opts {
     pub cancel: Option<Arc<Cancel>>,
     /// Open the byte pipe some other way (cable tunnel). Implies TCP lanes, no QUIC.
     pub dial: Option<crate::usb::Dialer>,
+    /// Called once a second with a one-line snapshot of the transfer (diagnostics log).
+    pub trace: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 /// Abort a transfer from another task (user pressed "cancel").
@@ -99,6 +101,8 @@ struct Sched {
     inflight: HashMap<u32, Flight>,
     acked: Vec<bool>,
     nacked: u32,
+    /// Raw bytes acknowledged in this run (for the per-second rate; never decreases).
+    acked_bytes: u64,
     hashes: Vec<Option<[u8; 32]>>,
     incarnation: Option<[u8; 16]>,
     fin_lane: Option<u16>,
@@ -134,6 +138,8 @@ struct Shared {
     quic: Option<(quinn::Endpoint, quinn::ClientConfig)>,
     pre: Mutex<Option<quinn::Connection>>,
     use_quic: AtomicBool,
+    /// The live QUIC connection, for the per-second trace.
+    conn: Mutex<Option<quinn::Connection>>,
 }
 
 /// One chunk ready for the wire.
@@ -224,6 +230,7 @@ impl Shared {
         if !s.acked[i as usize] {
             s.acked[i as usize] = true;
             s.nacked += 1;
+            s.acked_bytes += self.desc.len_of(i) as u64;
             s.last_progress = Instant::now();
             if let Some(f) = s.inflight.remove(&i) {
                 let t = f.sent.elapsed().as_secs_f64();
@@ -417,6 +424,7 @@ impl Shared {
                     if !s.acked[*i as usize] && s.hashes[*i as usize] == Some(*h) {
                         s.acked[*i as usize] = true;
                         s.nacked += 1;
+                        s.acked_bytes += self.desc.len_of(*i) as u64;
                         s.inflight.remove(i);
                         got += 1;
                     }
@@ -634,6 +642,7 @@ async fn quic_session(sh: &Arc<Shared>, lane: u16) -> io::Result<()> {
                 .map_err(|e| bad(e.to_string()))?
         }
     };
+    *sh.conn.lock().unwrap() = Some(conn.clone());
     let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| bad(e.to_string()))?;
     handshake(sh, lane, &mut rx, &mut tx).await?;
     let (ctl_tx, mut ctl_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -768,7 +777,7 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
     let n = desc.count();
     let sh = Arc::new(Shared {
         s: Mutex::new(Sched {
-            queue: VecDeque::new(), inflight: HashMap::new(), acked: vec![false; n as usize], nacked: 0,
+            queue: VecDeque::new(), inflight: HashMap::new(), acked: vec![false; n as usize], nacked: 0, acked_bytes: 0,
             hashes: vec![None; n as usize], incarnation: None, fin_lane: None, done: None, fatal: None,
             ack_ewma: 0.0, last_progress: Instant::now(), stats: Stats::default(), cc: String::new(), quic: None,
         }),
@@ -776,7 +785,7 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
         socks: Mutex::new(HashMap::new()), end: Notify::new(),
         level_idx: AtomicUsize::new(1), t_enc_ns: AtomicU64::new(0), t_send_ns: AtomicU64::new(0),
         cpu: tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get())),
-        quic, pre: Mutex::new(None), use_quic: AtomicBool::new(false),
+        quic, pre: Mutex::new(None), use_quic: AtomicBool::new(false), conn: Mutex::new(None),
     });
     // Transport: QUIC unless it cannot even complete a handshake (UDP blocked), then TCP.
     let mut transport = "tcp";
@@ -812,6 +821,9 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
     let mut prev: HashMap<u16, net::TcpInfo> = HashMap::new();
     let mut hold = Instant::now() + Duration::from_millis(700);
     let debug = std::env::var_os("FERRY5_DEBUG").is_some();
+    let mut last_trace = Instant::now();
+    let mut tr0 = TraceBase::default();
+    let mut q0 = QuicBase::now();
     loop {
         let end = sh.end.notified();
         tokio::pin!(end);
@@ -860,6 +872,13 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
                 }
             }
         }
+        if let Some(tr) = &sh.opts.trace {
+            let dt = last_trace.elapsed().as_secs_f64();
+            if dt >= 1.0 {
+                last_trace = Instant::now();
+                tr(trace_line(&sh, dt, &mut tr0, &mut q0));
+            }
+        }
         if quic_mode && !hybrid {
             continue;
         }
@@ -894,6 +913,64 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
         "repair_chunks": st.repair_chunks, "reconnects": st.reconnects, "reused_chunks": st.reused_chunks,
         "first_data_s": st.first_data_s, "quic": s.quic.clone(),
     }))
+}
+
+/// Counters at the previous trace line; each line reports the change since then.
+#[derive(Default)]
+struct TraceBase {
+    acked: u64,
+    wire: u64,
+    dup: u64,
+}
+
+struct QuicBase {
+    lost: u64,
+    sent: u64,
+    acks: u64,
+    limited: u64,
+    heavy: u64,
+}
+
+impl QuicBase {
+    fn now() -> Self {
+        use crate::cc::PROBE;
+        QuicBase { lost: 0, sent: 0, acks: PROBE.acks.load(Relaxed), limited: PROBE.limited.load(Relaxed), heavy: PROBE.heavy_loss.load(Relaxed) }
+    }
+}
+
+/// One line: what moved in the last `dt` seconds, where the chunks are, and (QUIC) what
+/// the path and FerryCC look like. Stalls show up as "0.0 MB/s acked" with chunks in flight.
+fn trace_line(sh: &Shared, dt: f64, b: &mut TraceBase, q: &mut QuicBase) -> String {
+    let (acked, wire, dup, inflight, queue, ack_ms, lanes) = {
+        let s = sh.s.lock().unwrap();
+        let mut per: std::collections::BTreeMap<u16, u32> = Default::default();
+        for f in s.inflight.values() {
+            *per.entry(f.lane).or_default() += 1;
+        }
+        let lanes: Vec<String> = per.iter()
+            .map(|(l, c)| if *l >= QUIC_LANE { format!("quic:{c}") } else { format!("{l}:{c}") }).collect();
+        (s.acked_bytes, s.stats.wire_bytes, s.stats.dup_bytes, s.inflight.len(), s.queue.len(), s.ack_ewma * 1e3, lanes.join(" "))
+    };
+    let rate = |now: u64, then: u64| now.saturating_sub(then) as f64 / 1e6 / dt;
+    let mut line = format!(
+        "t={:.1}s {:.1} MB/s acked, {:.1} MB/s on wire, dup +{:.1} MB, in flight {inflight} [{lanes}], queued {queue}, ack {ack_ms:.0} ms, zstd {}",
+        sh.started.elapsed().as_secs_f64(), rate(acked, b.acked), rate(wire, b.wire), dup.saturating_sub(b.dup) as f64 / 1e6, sh.level());
+    *b = TraceBase { acked, wire, dup };
+    let conn = sh.conn.lock().unwrap().clone();
+    if let Some(c) = conn {
+        use crate::cc::PROBE;
+        let p = c.stats().path;
+        let (acks, limited, heavy) = (PROBE.acks.load(Relaxed), PROBE.limited.load(Relaxed), PROBE.heavy_loss.load(Relaxed));
+        let da = acks.saturating_sub(q.acks);
+        let lim_pct = if da > 0 { limited.saturating_sub(q.limited) as f64 * 100.0 / da as f64 } else { 0.0 };
+        line += &format!(
+            " | quic rtt {:.1} ms, lost +{}/{} pkts, cwnd {} KB | ferrycc rate {:.1} MB/s, min_rtt {:.1} ms, window {} KB, in flight {} KB, window-limited {lim_pct:.0}%, heavy-loss rounds +{}{}",
+            p.rtt.as_secs_f64() * 1e3, p.lost_packets.saturating_sub(q.lost), p.sent_packets.saturating_sub(q.sent), p.cwnd / 1024,
+            PROBE.rate.load(Relaxed) as f64 / 1e6, PROBE.min_rtt_us.load(Relaxed) as f64 / 1e3, PROBE.window.load(Relaxed) / 1024,
+            PROBE.in_flight.load(Relaxed) / 1024, heavy.saturating_sub(q.heavy), if PROBE.startup.load(Relaxed) { ", startup" } else { "" });
+        *q = QuicBase { lost: p.lost_packets, sent: p.sent_packets, acks, limited, heavy };
+    }
+    line
 }
 
 pub fn hex(b: &[u8]) -> String {

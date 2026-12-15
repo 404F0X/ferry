@@ -9,8 +9,31 @@ use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 use std::any::Any;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// What the most recently active FerryCC believes, for the sender's once-a-second trace.
+/// Process-wide: files are sent one at a time, so this is the current transfer's controller.
+pub struct Probe {
+    /// Max delivery rate estimate, bytes/s.
+    pub rate: AtomicU64,
+    pub min_rtt_us: AtomicU64,
+    pub window: AtomicU64,
+    pub in_flight: AtomicU64,
+    pub startup: AtomicBool,
+    /// ACK batches seen, and how many of them arrived while the sender was not app-limited
+    /// (it had data but the window or pacing held it back).
+    pub acks: AtomicU64,
+    pub limited: AtomicU64,
+    /// Rounds that lost more than LOSS_THRESH and cut the rate estimate.
+    pub heavy_loss: AtomicU64,
+}
+
+pub static PROBE: Probe = Probe {
+    rate: AtomicU64::new(0), min_rtt_us: AtomicU64::new(0), window: AtomicU64::new(0), in_flight: AtomicU64::new(0),
+    startup: AtomicBool::new(true), acks: AtomicU64::new(0), limited: AtomicU64::new(0), heavy_loss: AtomicU64::new(0),
+};
 
 const LOSS_THRESH: f64 = 0.08;
 const RATE_ROUNDS: usize = 10;
@@ -82,6 +105,12 @@ impl FerryCc {
         let bdp = rate * self.min_rtt.as_secs_f64();
         self.window = ((bdp * GAINS[self.cycle]) as u64).max(self.min_window());
     }
+    fn publish(&self) {
+        PROBE.rate.store(self.max_rate() as u64, Relaxed);
+        PROBE.min_rtt_us.store(if self.min_rtt == Duration::MAX { 0 } else { self.min_rtt.as_micros() as u64 }, Relaxed);
+        PROBE.window.store(self.window, Relaxed);
+        PROBE.startup.store(self.startup, Relaxed);
+    }
     fn end_round(&mut self, now: Instant) {
         let total = self.round_acked + self.round_lost;
         let heavy_loss = total > 20 * self.mtu && self.round_lost as f64 > LOSS_THRESH * total as f64;
@@ -92,6 +121,7 @@ impl FerryCc {
             }
         }
         if heavy_loss {
+            PROBE.heavy_loss.fetch_add(1, Relaxed);
             // We overfilled a queue: drop the estimate, leave startup.
             for r in self.rates.iter_mut() {
                 *r *= 0.85;
@@ -140,7 +170,12 @@ impl Controller for FerryCc {
         }
     }
 
-    fn on_end_acks(&mut self, now: Instant, _in_flight: u64, app_limited: bool, _largest: Option<u64>) {
+    fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, _largest: Option<u64>) {
+        PROBE.acks.fetch_add(1, Relaxed);
+        if !app_limited {
+            PROBE.limited.fetch_add(1, Relaxed);
+        }
+        PROBE.in_flight.store(in_flight, Relaxed);
         self.samples.push_back((now, self.delivered));
         let span = self.srtt.max(Duration::from_millis(1));
         while self.samples.len() > 2 && now.duration_since(self.samples[1].0) >= span {
@@ -158,6 +193,7 @@ impl Controller for FerryCc {
         }
         self.maybe_end_round(now);
         self.recompute();
+        self.publish();
     }
 
     fn on_congestion_event(&mut self, now: Instant, _sent: Instant, persistent: bool, lost: u64) {
@@ -174,6 +210,7 @@ impl Controller for FerryCc {
         }
         self.maybe_end_round(now);
         self.recompute();
+        self.publish();
     }
 
     fn on_mtu_update(&mut self, mtu: u16) {

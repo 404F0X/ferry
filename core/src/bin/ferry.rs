@@ -12,7 +12,7 @@ fn usage() -> ! {
                  [--bind 0.0.0.0] [--port 7945] [--quota-gib 64] [--verify-disk] [--once] [--mptcp]
   ferry5 send    --invite invite.json --host IP [--port 7945] [--lanes auto|1..16]
                  [--transport auto|quic|tcp|hybrid] [--compress auto|off|1..19]
-                 [--cc auto|bbr|cubic|system] [--mptcp] [--no-endgame] [--patience-s 300] FILE");
+                 [--cc auto|bbr|cubic|system] [--mptcp] [--no-endgame] [--trace] [--patience-s 300] FILE");
     std::process::exit(2)
 }
 
@@ -151,6 +151,7 @@ fn main() {
                 let out = send::run(src, ccfg, quic, send::Opts {
                     addr: (host, port).into(), token, lanes, lanes_max: 8, auto, patience: Duration::from_secs(patience),
                     net, endgame: !a.flag("--no-endgame"), transport, compress, progress: None, cancel: None, dial: None,
+                    trace: a.flag("--trace").then(|| std::sync::Arc::new(|l: String| eprintln!("{l}")) as std::sync::Arc<dyn Fn(String) + Send + Sync>),
                 }).await?;
                 println!("{out}");
                 Ok(())

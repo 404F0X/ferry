@@ -306,7 +306,7 @@ impl Inner {
         }
         let mut l = self.log.lock().unwrap();
         l.push_back(line);
-        while l.len() > 400 {
+        while l.len() > 2000 {
             l.pop_front();
         }
     }
@@ -551,9 +551,16 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, route: Route, pin: [u8; 32], fi
             // scaler needs Linux TCP_INFO (absent on Windows and iOS), so open 8 at once.
             addr, token, lanes: if cable.is_some() { 8 } else if cc { 1 } else { 6 }, lanes_max: 8, auto: cable.is_none(),
             patience: Duration::from_secs(300),
-            net: NetOpts { cc: (cc && cable.is_none()).then(|| "bbr".to_string()), mptcp: false }, endgame: true,
+            net: NetOpts { cc: (cc && cable.is_none()).then(|| "bbr".to_string()), mptcp: false },
+            // Endgame re-sends a chunk stuck on another lane. A cable never loses data, so a stuck
+            // chunk means the receiver is busy, and a second copy only adds to its backlog.
+            endgame: cable.is_none(),
             transport: if cable.is_some() { send::Transport::Tcp } else { pref_t }, compress: pref_c,
             progress: Some(progress), cancel: Some(cancel.clone()), dial: cable.clone(),
+            trace: Some({
+                let (inner, n) = (inner.clone(), files.len());
+                Arc::new(move |l: String| inner.log(format!("send #{id}: file {}/{n} {l}", k + 1)))
+            }),
         };
         let qc = quic::client_config(cfg.clone()).map_err(fail)?;
         let r = send::run(path, cfg.clone(), Some((ep.clone(), qc)), opts).await;
@@ -567,10 +574,10 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, route: Route, pin: [u8; 32], fi
                         q["rtt_ms"].as_f64().unwrap_or(0.0), q["min_rtt_ms"].as_f64().unwrap_or(0.0),
                         q["lost_packets"], q["sent_packets"], q["cwnd"].as_u64().unwrap_or(0) / 1024, q["mtu"])
                 } else { String::new() };
-                inner.log(format!("send #{id}: file {}/{}: {} in {:.2}s = {:.1} MB/s via {} ({}), on wire {} ({} zstd chunks), reconnects {}, resent {}{quic}",
+                inner.log(format!("send #{id}: file {}/{}: {} in {:.2}s = {:.1} MB/s via {} ({}), on wire {} ({} zstd chunks), dup {}, reconnects {}, resent {}{quic}",
                     k + 1, files.len(), mb(size), v["elapsed_s"].as_f64().unwrap_or(0.0), v["file_MBps"].as_f64().unwrap_or(0.0),
                     v["transport"].as_str().unwrap_or("?"), v["cc"].as_str().unwrap_or("?"), mb(v["wire_bytes"].as_u64().unwrap_or(0)),
-                    v["zstd_chunks"], v["reconnects"], v["resent_chunks"]));
+                    v["zstd_chunks"], mb(v["dup_bytes"].as_u64().unwrap_or(0)), v["reconnects"], v["resent_chunks"]));
                 per_file.push(v);
             }
             Err(_) if cancel.is_set() => {
