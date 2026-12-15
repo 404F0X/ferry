@@ -57,6 +57,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandlerWithReply
             started = true
             let b = Bonjour(id: deviceId())
             b.onChange = { [weak self] peers in self?.push(["ev": "peers", "peers": peers]) }
+            b.onPermission = { [weak self] ok in self?.push(["ev": "localnet", "ok": ok]) }
             b.publish(name: name, kind: kind, fp: info["fp"] as? String ?? "", port: info["port"] as? Int ?? 0)
             b.start()
             bonjour = b
@@ -104,6 +105,10 @@ final class WebViewController: UIViewController, WKScriptMessageHandlerWithReply
         case "open_folder":
             // Opens the Files app at On My iPad › Ferry › Ferry.
             if let url = URL(string: "shareddocuments://" + receivedDir.path) { UIApplication.shared.open(url) }
+            replyHandler(json([String: Any]()), nil)
+        case "open_settings":
+            // The app's own Settings page holds the 本地网络 switch.
+            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
             replyHandler(json([String: Any]()), nil)
         case "haptic":
             haptic(body["kind"] as? String ?? "light")

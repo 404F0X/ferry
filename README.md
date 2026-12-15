@@ -22,7 +22,7 @@ lab/       丢包/延迟/断网测试床和自动化测试
    ```sh
    git init && git add . && git commit -m "Ferry 0.6"
    git branch -M main
-   git remote add origin https://github.com/404F0X/ferry.git
+   git remote add origin https://github.com/<你的用户名>/ferry.git
    git push -u origin main
    ```
 2. 打开仓库的 **Actions** 页面，等 `build` 跑完（Windows 约 10 分钟，iPad 约 10 分钟）。
@@ -47,7 +47,7 @@ iPadOS 17.6.1 装不了 TrollStore（它只支持到 17.0），所以用免费 A
 3. 把 `Ferry-iPad.ipa` 拖进 Sideloadly，填入 Apple ID，点 Start。建议用一个小号 Apple ID。
 4. iPad 上：设置 › 隐私与安全性 › **开发者模式** → 打开，按提示重启。
 5. iPad 上：设置 › 通用 › VPN 与设备管理 › 点你的 Apple ID → **信任**。
-6. 第一次打开 Ferry 时，系统会问"是否允许查找本地网络上的设备"，**选允许**。选错了的话，到 设置 › Ferry › 本地网络 里打开。
+6. 第一次打开 Ferry 时，系统会问"是否允许查找本地网络上的设备"，**选允许**。如果点了"不允许"，Ferry 的界面会直接告诉你，并给出"前往设置开启"的按钮（设置 › Ferry › 本地网络）。这个弹窗只会在 App 处于前台、第一次真正访问局域网时出现；Ferry 只在启动后的前台阶段开始搜索设备，所以不会因为在后台被系统静默拒绝。
 
 收到的文件在"文件" App › 我的 iPad › Ferry › Ferry。发送时可以选"照片和视频"（发原图，不转码）或"文件"。
 **传输时请让 Ferry 留在前台**：iPadOS 会在后台约 30 秒后挂起它；回到前台后，传输会从断点继续。

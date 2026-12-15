@@ -112,6 +112,27 @@ class NodeTests(unittest.TestCase):
         self.a.wait(lambda e:e["ev"]=="send" and e["state"]=="canceled",10)
         self.b.wait(lambda e:e["ev"]=="offer_closed" and e["id"]==off["id"],10)
 
+    def test_unreachable_first_address(self):
+        # Like a PC advertising a Hyper-V/WSL adapter first: that address never answers.
+        self.peer.update(addr="10.77.0.99",addrs=["10.77.0.99",B_ADDR])
+        f=self.mk("v.bin",5_000_000)
+        sid=self.send([f])
+        off=self.b.wait(lambda e:e["ev"]=="offer",20);self.b.call(cmd="respond",id=off["id"],accept=True)
+        self.a.wait(lambda e:e["ev"]=="send" and e["state"]=="done",60)
+
+    def test_progress_is_smooth(self):
+        f=self.mk("smooth.bin",100_000_000)
+        sid=self.send([f])
+        off=self.b.wait(lambda e:e["ev"]=="offer");self.b.call(cmd="respond",id=off["id"],accept=True)
+        seen=[0]
+        while True:
+            e=self.b.wait(lambda e:e["ev"]=="recv",60)
+            if e["state"]=="done":break
+            seen.append(e["bytes"])
+        jumps=[b-a for a,b in zip(seen,seen[1:])]
+        self.assertGreater(len(seen),15,seen)
+        self.assertLess(max(jumps),12_000_000,jumps)
+
     def test_wrong_fingerprint_refused(self):
         self.peer["fp"]="ab"*32
         self.send([self.mk("p.bin",1000)])

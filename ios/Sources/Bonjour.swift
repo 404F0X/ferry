@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Publishes and browses `_ferry._udp` with Apple's Bonjour. Windows uses mdns-sd for the
 /// same service, so they see each other. (Raw multicast would need an Apple entitlement
@@ -11,6 +12,9 @@ final class Bonjour: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     private var services: [NetService] = []
     private var peers: [String: [String: Any]] = [:]
     var onChange: (([[String: Any]]) -> Void)?
+    /// false = the user denied Local Network access (Settings › Ferry › 本地网络).
+    var onPermission: ((Bool) -> Void)?
+    private var probe: NWBrowser?
 
     init(id: String) {
         myId = id
@@ -34,6 +38,22 @@ final class Bonjour: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
 
     func start() {
         browser.searchForServices(ofType: type, inDomain: "local.")
+        // NetServiceBrowser just stays silent when Local Network access is denied.
+        // NWBrowser reports it: .waiting/.failed with DNS error PolicyDenied (-65570).
+        let p = NWBrowser(for: .bonjour(type: "_ferry._udp", domain: nil), using: NWParameters())
+        p.stateUpdateHandler = { [weak self] state in
+            var allowed: Bool?
+            switch state {
+            case .ready: allowed = true
+            case .waiting(let e), .failed(let e):
+                if case .dns(let code) = e, code == -65570 { allowed = false }
+            default: break
+            }
+            if let a = allowed { DispatchQueue.main.async { self?.onPermission?(a) } }
+        }
+        p.browseResultsChangedHandler = { _, _ in }
+        p.start(queue: .main)
+        probe = p
     }
 
     func resend() {
@@ -66,13 +86,17 @@ final class Bonjour: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     }
 
     private func update(_ s: NetService) {
-        guard let addrs = s.addresses,
-              let ip = addrs.compactMap(Bonjour.ipv4).first(where: Bonjour.isPrivate) else { return }
+        // A PC often advertises several addresses (Hyper-V, WSL, VPN adapters...).
+        // Pass all of them; the core races connections and keeps the one that answers.
+        let all = (s.addresses ?? []).compactMap(Bonjour.ipv4).filter(Bonjour.isPrivate)
+        var seen = Set<String>()
+        let ips = all.filter { seen.insert($0).inserted }
+        guard let ip = ips.first else { return }
         let txt = s.txtRecordData().map { NetService.dictionary(fromTXTRecord: $0) } ?? [:]
         func str(_ k: String) -> String? { txt[k].flatMap { String(data: $0, encoding: .utf8) } }
         guard let fp = str("fp"), fp.count == 64, str("id") != myId else { return }
         peers[s.name] = ["id": str("id") ?? s.name, "name": str("n") ?? s.name, "kind": str("k") ?? "desktop",
-                         "fp": fp, "addr": ip, "port": s.port]
+                         "fp": fp, "addr": ip, "addrs": ips, "port": s.port]
         emit()
     }
 

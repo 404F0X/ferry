@@ -127,7 +127,16 @@ impl Node {
             }
             "send" => {
                 let p = &req["peer"];
-                let ip: IpAddr = p["addr"].as_str().unwrap_or("").parse().map_err(|_| bad("peer address"))?;
+                // Every address the peer advertised; the first that answers is used.
+                let mut ips: Vec<IpAddr> = p["addrs"].as_array().map(|a| a.iter()
+                    .filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default();
+                if let Some(a) = p["addr"].as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+                    if !ips.contains(&a) { ips.insert(0, a); }
+                }
+                ips.retain(|ip| lan_ok(*ip));
+                if ips.is_empty() {
+                    return Err(bad("peer address"));
+                }
                 let port = p["port"].as_u64().ok_or_else(|| bad("peer port"))? as u16;
                 let pin = unhex32(p["fp"].as_str().unwrap_or(""))?;
                 let files: Vec<PathBuf> = req["files"].as_array().ok_or_else(|| bad("files"))?
@@ -135,7 +144,7 @@ impl Node {
                 if files.is_empty() {
                     return Err(bad("no files"));
                 }
-                Ok(json!({"id": self.send((ip, port).into(), pin, files)}))
+                Ok(json!({"id": self.send(ips.into_iter().map(|ip| SocketAddr::from((ip, port))).collect(), pin, files)}))
             }
             "respond" => {
                 let id = req["id"].as_u64().ok_or_else(|| bad("id"))?;
@@ -161,13 +170,13 @@ impl Node {
         r.unwrap_or_else(|e| json!({"error": e.to_string()}))
     }
 
-    fn send(&self, addr: SocketAddr, pin: [u8; 32], files: Vec<PathBuf>) -> u64 {
+    fn send(&self, addrs: Vec<SocketAddr>, pin: [u8; 32], files: Vec<PathBuf>) -> u64 {
         let id = self.inner.next_send.fetch_add(1, Relaxed);
         let cancel = Arc::new(send::Cancel::default());
         self.inner.sends.lock().unwrap().insert(id, cancel.clone());
         let inner = self.inner.clone();
         self.rt.spawn(async move {
-            let r = send_batch(&inner, id, addr, pin, files, cancel.clone()).await;
+            let r = send_batch(&inner, id, addrs, pin, files, cancel.clone()).await;
             inner.sends.lock().unwrap().remove(&id);
             if let Err((state, e)) = r {
                 (inner.emit)(json!({"ev": "send", "id": id, "state": state, "error": e}));
@@ -239,22 +248,52 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(rd: &mut R, wr: &
     }
 }
 
-/// Ask the receiver's user. QUIC first; TCP if UDP is blocked.
-async fn offer(addr: SocketAddr, cfg: &Arc<rustls::ClientConfig>, ep: &quinn::Endpoint, body: &[u8]) -> io::Result<[u8; 32]> {
+/// Ask the receiver's user. A peer may advertise several addresses (virtual adapters,
+/// VPNs, a second NIC): race QUIC handshakes to all of them, then TCP if UDP is blocked,
+/// and keep the first address that answers for the transfer itself.
+async fn offer(addrs: &[SocketAddr], cfg: &Arc<rustls::ClientConfig>, ep: &quinn::Endpoint, body: &[u8])
+    -> io::Result<(SocketAddr, [u8; 32])> {
     let qcfg = quic::client_config(cfg.clone())?;
-    if let Ok(c) = ep.connect_with(qcfg, addr, "ferry-lan") {
-        if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_millis(1500), c).await {
+    let mut set = tokio::task::JoinSet::new();
+    for &a in addrs {
+        if let Ok(c) = ep.connect_with(qcfg.clone(), a, "ferry-lan") {
+            set.spawn(async move { (a, tokio::time::timeout(Duration::from_millis(2500), c).await) });
+        }
+    }
+    let mut last = bad("no address answered");
+    while let Some(r) = set.join_next().await {
+        if let Ok((a, Ok(Ok(conn)))) = r {
+            set.abort_all();
             let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| bad(e.to_string()))?;
             let r = exchange(&mut rx, &mut tx, body).await;
             conn.close(0u32.into(), b"");
-            return r;
+            return r.map(|t| (a, t));
+        } else if let Ok((a, Ok(Err(e)))) = r {
+            last = bad(format!("{a}: {e}"));
         }
     }
-    let tcp = net::connect(addr, &NetOpts { cc: None, mptcp: false }).await?;
-    let name = rustls::pki_types::ServerName::try_from("ferry-lan").unwrap();
-    let tls = tokio_rustls::TlsConnector::from(cfg.clone()).connect(name, tcp).await?;
-    let (mut rd, mut wr) = tokio::io::split(tls);
-    exchange(&mut rd, &mut wr, body).await
+    let mut set = tokio::task::JoinSet::new();
+    for &a in addrs {
+        let cfg = cfg.clone();
+        set.spawn(async move {
+            let tcp = net::connect(a, &NetOpts { cc: None, mptcp: false }).await?;
+            let name = rustls::pki_types::ServerName::try_from("ferry-lan").unwrap();
+            let tls = tokio_rustls::TlsConnector::from(cfg).connect(name, tcp).await?;
+            io::Result::Ok((a, tls))
+        });
+    }
+    while let Some(r) = set.join_next().await {
+        match r {
+            Ok(Ok((a, tls))) => {
+                set.abort_all();
+                let (mut rd, mut wr) = tokio::io::split(tls);
+                return exchange(&mut rd, &mut wr, body).await.map(|t| (a, t));
+            }
+            Ok(Err(e)) => last = e,
+            Err(_) => {}
+        }
+    }
+    Err(bad(format!("could not reach the device ({last})")))
 }
 
 /// Best effort: tell the receiver this batch is off, so its UI does not wait.
@@ -282,7 +321,7 @@ async fn notify_cancel(addr: SocketAddr, cfg: &Arc<rustls::ClientConfig>, ep: &q
     let _ = tokio::time::timeout(Duration::from_secs(3), job).await;
 }
 
-async fn send_batch(inner: &Arc<Inner>, id: u64, addr: SocketAddr, pin: [u8; 32], files: Vec<PathBuf>, cancel: Arc<send::Cancel>)
+async fn send_batch(inner: &Arc<Inner>, id: u64, addrs: Vec<SocketAddr>, pin: [u8; 32], files: Vec<PathBuf>, cancel: Arc<send::Cancel>)
     -> Result<(), (&'static str, String)> {
     let fail = |e: io::Error| ("failed", e.to_string());
     let mut list = Vec::new();
@@ -300,8 +339,8 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, addr: SocketAddr, pin: [u8; 32]
     let ep = quic::endpoint((IpAddr::from([0u8, 0, 0, 0]), 0).into(), None, &sec).map_err(fail)?;
     let (me, kind) = inner.name.lock().unwrap().clone();
     let body = json!({"name": me, "kind": kind, "files": list.iter().map(|f| json!({"name": f.1, "size": f.2})).collect::<Vec<_>>()}).to_string();
-    let token = tokio::select! {
-        r = offer(addr, &cfg, &ep, body.as_bytes()) => match r {
+    let (addr, token) = tokio::select! {
+        r = offer(&addrs, &cfg, &ep, body.as_bytes()) => match r {
             Ok(t) => t,
             Err(e) if e.to_string().contains("rejected") => return Err(("rejected", e.to_string())),
             Err(e) => return Err(fail(e)),

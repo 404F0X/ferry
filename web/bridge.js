@@ -36,6 +36,7 @@
       openFolder: () => post({ op: 'open_folder' }),
       openFile: () => post({ op: 'open_folder' }),
       haptic: (k) => post({ op: 'haptic', kind: k }),
+      openSettings: () => post({ op: 'open_settings' }),
     };
   }
 

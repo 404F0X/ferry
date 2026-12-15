@@ -45,7 +45,13 @@
   const sub = root.querySelector('#sub');
   add(`<div class="abs" style="left:20px;top:192px;font-size:13px;color:var(--muted)">附近</div>`);
   const devLayer = add(`<div class="abs" style="left:0;top:0;width:0;height:0"></div>`);
-  const searching = add(`<div class="abs" style="left:24px;right:24px;top:248px;text-align:center;font-size:15px;color:var(--muted);pointer-events:none">正在查找附近的设备…</div>`);
+  const searching = add(`<div class="abs" style="left:24px;right:24px;top:248px;text-align:center;font-size:15px;line-height:21px;color:var(--muted);pointer-events:none">正在查找附近的设备…</div>`);
+  // iPad: Local Network access denied -> say so, and offer the Settings page.
+  const denied = add(`<button class="abs" style="left:24px;right:24px;top:236px;display:none;flex-direction:column;align-items:center;gap:4px;text-align:center">
+    <span style="font-size:15px;font-weight:600;color:var(--fg)">Ferry 没有“本地网络”权限</span>
+    <span style="font-size:13px;color:var(--muted)">所以找不到附近的设备</span>
+    <span style="font-size:15px;color:var(--accent);margin-top:4px">前往设置开启</span></button>`);
+  denied.addEventListener('click', () => F.openSettings && F.openSettings());
   const parts = [];
   for (let i = 0; i < 16; i++) parts.push(add(`<span class="abs" style="left:0;top:0;width:5px;height:5px;border-radius:50%;background:var(--accent);opacity:0;pointer-events:none"></span>`));
   const hintEl = add(`<div class="abs" style="left:24px;right:24px;top:376px;text-align:center;font-size:13px;line-height:18px;color:var(--muted);pointer-events:none"></div>`);
@@ -110,7 +116,8 @@
     const ready = S.mode === 'ready';
     S.dev.forEach((d, i) => { sp['a' + i].x = sp['a' + i].to = ready ? 1 : 0.45; });
     S.devDirty = false;
-    sub.textContent = `${S.me.name || '这台设备'} · ${S.peers.length ? S.peers.length + ' 台设备可用' : '没有找到设备'}`;
+    sub.textContent = `${S.me.name || '这台设备'} · ${S.denied ? '本地网络已关闭' : S.peers.length ? S.peers.length + ' 台设备可用' : '没有找到设备'}`;
+    devLayer.style.display = S.denied ? 'none' : '';
   }
   const flowing = () => S.mode === 'sending' || S.mode === 'receiving';
   const canRelayout = () => !flowing() && S.mode !== 'done' && !drag;
@@ -418,10 +425,14 @@
     switch (e.ev) {
       case 'peers': {
         const ps = (e.peers || []).filter((p) => p.addr && p.port);
-        const key = (l) => l.map((p) => p.id + p.name + p.addr).join('|');
+        const key = (l) => l.map((p) => p.id + p.name + (p.addrs || [p.addr]).join(',')).join('|');
         if (key(ps) !== key(S.peers)) { S.peers = ps; S.devDirty = true; if (canRelayout()) layoutDevices(); }
         break;
       }
+      case 'localnet':
+        S.denied = !e.ok; denied.style.display = S.denied ? 'flex' : 'none';
+        layoutDevices();
+        break;
       case 'offer':
         S.offers.push(e); pumpOffers(); break;
       case 'offer_closed':
@@ -478,7 +489,7 @@
       e.status.style.opacity = clamp(sp['st' + i].x).toFixed(2);
       e.status.style.color = st.red ? th.red : (['已发送', '已接收', '正在发送…', '正在接收…'].includes(st.status) ? th.accent : th.muted);
     });
-    to('search', S.peers.length ? 0 : 1, 0.3, 0);
+    to('search', S.peers.length || S.denied ? 0 : 1, 0.3, 0);
     searching.style.opacity = clamp(sp.search.x).toFixed(3);
     // particles along a curve between the stack and the device
     const fa = clamp(sp.flowA.x);

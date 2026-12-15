@@ -36,13 +36,16 @@ impl Discovery {
                     ServiceEvent::ServiceResolved(info) => {
                         let pid = info.get_property_val_str("id").unwrap_or(info.get_fullname()).to_string();
                         let fp = info.get_property_val_str("fp").unwrap_or("").to_string();
-                        let addr = info.get_addresses_v4().into_iter().map(|a| IpAddr::V4(*a)).find(private);
+                        let mut all: Vec<IpAddr> = info.get_addresses_v4().into_iter().map(|a| IpAddr::V4(*a)).filter(private).collect();
+                        all.sort();
+                        let addr = all.first().copied();
                         if pid == me || fp.len() != 64 || addr.is_none() {
                             false
                         } else {
                             names.insert(info.get_fullname().to_string(), pid.clone());
                             let p = json!({
                                 "id": pid, "fp": fp, "port": info.get_port(), "addr": addr.unwrap().to_string(),
+                                "addrs": all.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
                                 "name": info.get_property_val_str("n").unwrap_or("未命名设备"),
                                 "kind": info.get_property_val_str("k").unwrap_or("desktop"),
                             });

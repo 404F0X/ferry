@@ -668,6 +668,9 @@ async fn quic_worker(sh: Arc<Shared>, lane: u16, conn: quinn::Connection, ctl: t
                 }
                 let t = Instant::now();
                 let mut s = conn.open_uni().await.map_err(|e| bad(e.to_string()))?;
+                // Lower chunk index first: chunks complete (and are acknowledged) in order
+                // instead of 64 streams sharing the link and finishing all at once.
+                let _ = s.set_priority(i32::MAX - e.i.min(i32::MAX as u32 - 1) as i32);
                 let hd = data_head(&e);
                 s.write_all(&hd[5..]).await.map_err(|e| bad(e.to_string()))?;
                 s.write_all(&e.wire).await.map_err(|e| bad(e.to_string()))?;
