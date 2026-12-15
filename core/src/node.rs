@@ -5,7 +5,7 @@ use crate::net::{self, NetOpts};
 use crate::proto::*;
 use crate::{quic, recv, send, usb};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -29,18 +29,20 @@ pub struct NodeConfig {
     pub usb: String,
 }
 
-/// How to reach a peer: its Wi-Fi addresses, or the cable.
+/// How to reach a peer: its Wi-Fi addresses, or the cable (plus its Wi-Fi addresses, if it is
+/// also on the network: then both links carry the transfer).
 #[derive(Clone)]
 enum Route {
     Lan(Vec<SocketAddr>),
-    Usb(String, usb::Dialer),
+    Usb(String, usb::Dialer, Vec<SocketAddr>),
 }
 
 impl Route {
     fn label(&self) -> String {
         match self {
             Route::Lan(a) => a.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "),
-            Route::Usb(id, _) => format!("cable ({id})"),
+            Route::Usb(id, _, lan) if lan.is_empty() => format!("cable ({id})"),
+            Route::Usb(id, _, lan) => format!("cable ({id}) + Wi-Fi {}", lan.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")),
         }
     }
 }
@@ -213,20 +215,15 @@ impl Node {
                         return Err(bad("cable disconnected"));
                     }
                     let d = usb::dialer_for(&self.inner.usb, id);
-                    return Ok(json!({"id": self.send(Route::Usb(id.to_string(), d), pin, files)}));
+                    // The UI attaches the same device's Wi-Fi addresses, if it sees it there too.
+                    let lan = lan_addrs(&p["lan"]);
+                    return Ok(json!({"id": self.send(Route::Usb(id.to_string(), d, lan), pin, files)}));
                 }
-                // Every address the peer advertised; the first that answers is used.
-                let mut ips: Vec<IpAddr> = p["addrs"].as_array().map(|a| a.iter()
-                    .filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default();
-                if let Some(a) = p["addr"].as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
-                    if !ips.contains(&a) { ips.insert(0, a); }
-                }
-                ips.retain(|ip| lan_ok(*ip));
-                if ips.is_empty() {
+                let addrs = lan_addrs(p);
+                if addrs.is_empty() {
                     return Err(bad("peer address"));
                 }
-                let port = p["port"].as_u64().ok_or_else(|| bad("peer port"))? as u16;
-                Ok(json!({"id": self.send(Route::Lan(ips.into_iter().map(|ip| SocketAddr::from((ip, port))).collect()), pin, files)}))
+                Ok(json!({"id": self.send(Route::Lan(addrs), pin, files)}))
             }
             "respond" => {
                 let id = req["id"].as_u64().ok_or_else(|| bad("id"))?;
@@ -272,13 +269,23 @@ impl Node {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Prefs {
     transport: send::Transport,
     /// None = adaptive; Some(0) = off.
     compress: Option<i32>,
     /// QUIC congestion controller and ACK frequency.
     quic: quic::Tune,
+    /// Cable and Wi-Fi together when the device is on both.
+    bond: bool,
+    /// TCP connections over Wi-Fi (Windows and iOS cannot scale them automatically).
+    wifi_lanes: u16,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { transport: send::Transport::Auto, compress: None, quic: quic::Tune::default(), bond: true, wifi_lanes: 6 }
+    }
 }
 
 fn parse_prefs(v: &Value) -> Prefs {
@@ -292,13 +299,27 @@ fn parse_prefs(v: &Value) -> Prefs {
         _ => None,
     };
     let quic = quic::Tune { cc: quic::Cc::parse(v["cc"].as_str()), sparse_ack: v["ack"].as_str() == Some("sparse") };
-    Prefs { transport, compress, quic }
+    let wifi_lanes = v["lanes"].as_str().and_then(|x| x.parse::<u16>().ok()).filter(|&n| (1..=16).contains(&n)).unwrap_or(6);
+    Prefs { transport, compress, quic, bond: v["bond"].as_str() != Some("off"), wifi_lanes }
 }
 
 fn prefs_json(p: &Prefs) -> Value {
     let t = match p.transport { send::Transport::Quic => "quic", send::Transport::Tcp => "tcp", _ => "auto" };
     json!({"transport": t, "compress": if p.compress == Some(0) { "off" } else { "auto" },
-        "cc": p.quic.cc.pref(), "ack": if p.quic.sparse_ack { "sparse" } else { "auto" }})
+        "cc": p.quic.cc.pref(), "ack": if p.quic.sparse_ack { "sparse" } else { "auto" },
+        "bond": if p.bond { "auto" } else { "off" }, "lanes": if p.wifi_lanes == 6 { "auto".to_string() } else { p.wifi_lanes.to_string() }})
+}
+
+/// Every LAN address a discovered peer advertised (`addr`, `addrs`) with its `port`.
+fn lan_addrs(p: &Value) -> Vec<SocketAddr> {
+    let mut ips: Vec<IpAddr> = p["addrs"].as_array().map(|a| a.iter()
+        .filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default();
+    if let Some(a) = p["addr"].as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+        if !ips.contains(&a) { ips.insert(0, a); }
+    }
+    ips.retain(|ip| lan_ok(*ip));
+    let Some(port) = p["port"].as_u64().filter(|&x| x > 0 && x <= u16::MAX as u64) else { return vec![] };
+    ips.into_iter().map(|ip| SocketAddr::from((ip, port as u16))).collect()
 }
 
 fn mb(b: u64) -> String {
@@ -468,10 +489,40 @@ async fn offer_usb(d: &usb::Dialer, cfg: &Arc<rustls::ClientConfig>, body: &[u8]
     exchange(&mut rd, &mut wr, body).await
 }
 
+/// The first of `addrs` that completes a QUIC handshake (or a TCP connect, for TCP lanes).
+async fn reachable(addrs: &[SocketAddr], cfg: &Arc<rustls::ClientConfig>, ep: &quinn::Endpoint, tcp: bool) -> Option<SocketAddr> {
+    let mut set = tokio::task::JoinSet::new();
+    for &a in addrs {
+        if tcp {
+            set.spawn(async move {
+                let ok = tokio::time::timeout(Duration::from_millis(1500), net::connect(a, &NetOpts { cc: None, mptcp: false })).await;
+                matches!(ok, Ok(Ok(_))).then_some(a)
+            });
+        } else if let Ok(c) = ep.connect_with(quic::client_config(cfg.clone()).ok()?, a, "ferry-lan") {
+            set.spawn(async move {
+                match tokio::time::timeout(Duration::from_millis(1500), c).await {
+                    Ok(Ok(conn)) => {
+                        conn.close(0u32.into(), b"");
+                        Some(a)
+                    }
+                    _ => None,
+                }
+            });
+        }
+    }
+    while let Some(r) = set.join_next().await {
+        if let Ok(Some(a)) = r {
+            set.abort_all();
+            return Some(a);
+        }
+    }
+    None
+}
+
 /// Best effort: tell the receiver this batch is off, so its UI does not wait.
 async fn notify_cancel(route: &Route, addr: SocketAddr, cfg: &Arc<rustls::ClientConfig>, ep: &quinn::Endpoint, token: [u8; 32]) {
     let f = frame(CANCEL, &token);
-    if let Route::Usb(_, d) = route {
+    if let Route::Usb(_, d, _) = route {
         let job = async {
             let mut tls = tls_dial(d, cfg).await?;
             tls.write_all(&f).await?;
@@ -529,7 +580,7 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, route: Route, pin: [u8; 32], fi
             match &route {
                 Route::Lan(addrs) => offer(addrs, &cfg, &ep, body.as_bytes(), &logf).await,
                 // Placeholder address: the cable dialer ignores it.
-                Route::Usb(_, d) => offer_usb(d, &cfg, body.as_bytes(), &logf).await.map(|t| (SocketAddr::from(([127, 0, 0, 1], 1)), t)),
+                Route::Usb(_, d, _) => offer_usb(d, &cfg, body.as_bytes(), &logf).await.map(|t| (SocketAddr::from(([127, 0, 0, 1], 1)), t)),
             }
         } => match r {
             Ok(t) => t,
@@ -538,71 +589,133 @@ async fn send_batch(inner: &Arc<Inner>, id: u64, route: Route, pin: [u8; 32], fi
         },
         _ = cancel.wait() => return Err(("canceled", "canceled".into())),
     };
-    let cable = match &route { Route::Usb(_, d) => Some(d.clone()), _ => None };
+    let (cable, lan) = match &route { Route::Usb(_, d, lan) => (Some(d.clone()), lan.clone()), _ => (None, vec![]) };
     inner.log(format!("send #{id}: accepted, using {}", if cable.is_some() { "the cable".to_string() } else { addr.to_string() }));
     let prefs = *inner.prefs.lock().unwrap();
     let (pref_t, pref_c) = (prefs.transport, prefs.compress);
+    let wifi_tcp = pref_t == send::Transport::Tcp;
     let cc = net::cc_available("bbr");
-    let mut done = 0u64;
+    // Bonding: find which of the device's Wi-Fi addresses answers; that link joins the cable.
+    let bond_addr = if cable.is_some() && prefs.bond && !lan.is_empty() {
+        let a = reachable(&lan, &cfg, &ep, wifi_tcp).await;
+        match a {
+            Some(a) => inner.log(format!("send #{id}: bonding: Wi-Fi {a} joins the cable ({})", if wifi_tcp { format!("{} TCP lanes", prefs.wifi_lanes) } else { "QUIC".into() })),
+            None => inner.log(format!("send #{id}: bonding: Wi-Fi did not answer; cable only")),
+        }
+        a
+    } else {
+        None
+    };
+    let n_files = list.len();
     let t_all = Instant::now();
-    let mut per_file = Vec::new();
-    for (k, (path, _, size)) in list.into_iter().enumerate() {
-        let progress = Arc::new(AtomicU64::new(0));
-        let reporter = {
-            let (inner, progress) = (inner.clone(), progress.clone());
-            tokio::spawn(async move {
-                loop {
-                    let b = done + progress.load(Relaxed);
-                    (inner.emit)(json!({"ev": "send", "id": id, "state": "sending", "bytes": b, "total": total, "file_index": k}));
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                }
-            })
+    let progress: Vec<Arc<AtomicU64>> = (0..n_files).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let reporter = {
+        let (inner, progress) = (inner.clone(), progress.clone());
+        tokio::spawn(async move {
+            loop {
+                let b: u64 = progress.iter().map(|p| p.load(Relaxed)).sum();
+                (inner.emit)(json!({"ev": "send", "id": id, "state": "sending", "bytes": b, "total": total}));
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+    };
+    // Several files at once: each file's fixed cost (connections, handshakes, slow start, the
+    // receiver's final sync and rename) overlaps with the others' data instead of idling the link.
+    // A big file runs alone (its lanes already fill the link), and two files with one name never
+    // run together (older receivers pick the output name without a lock).
+    const PARALLEL: usize = 4;
+    const ALONE: u64 = 64 << 20;
+    const BOND_MIN: u64 = 16 << 20;
+    let mut queue: VecDeque<(usize, PathBuf, String, u64)> = list.into_iter().enumerate().map(|(k, (p, n, s))| (k, p, n, s)).collect();
+    let mut set = tokio::task::JoinSet::new();
+    let mut names: HashSet<String> = HashSet::new();
+    let mut alone = false;
+    let mut per_file = vec![Value::Null; n_files];
+    let result: Result<(), (&'static str, String)> = loop {
+        while set.len() < PARALLEL && !alone {
+            let Some((_, _, name, size)) = queue.front() else { break };
+            let big = *size >= ALONE;
+            if (big && !set.is_empty()) || names.contains(name) {
+                break;
+            }
+            let (k, path, name, size) = queue.pop_front().unwrap();
+            names.insert(name.clone());
+            alone = big;
+            let bond = bond_addr.filter(|_| size >= BOND_MIN);
+            let opts = send::Opts {
+                // Cable: no loss, but each usbmux tunnel has its own small window, and the lane
+                // scaler needs Linux TCP_INFO (absent on Windows and iOS), so open 8 at once.
+                addr, token, lanes: if cable.is_some() { 8 } else if cc { 1 } else { prefs.wifi_lanes },
+                lanes_max: if cable.is_some() { 8 } else { prefs.wifi_lanes.max(8) }, auto: cable.is_none(),
+                patience: Duration::from_secs(300),
+                net: NetOpts { cc: (cc && cable.is_none()).then(|| "bbr".to_string()), mptcp: false },
+                // Endgame re-sends a chunk stuck on another lane. A cable never loses data, so a stuck
+                // chunk means the receiver is busy, and a second copy only adds to its backlog. Bonded,
+                // it only crosses links: the faster link finishes the slower one's tail.
+                endgame: cable.is_none() || bond.is_some(),
+                transport: if cable.is_some() { send::Transport::Tcp } else { pref_t }, compress: pref_c,
+                progress: Some(progress[k].clone()), cancel: Some(cancel.clone()), dial: cable.clone(),
+                bond, bond_tcp: if bond.is_some() && wifi_tcp { prefs.wifi_lanes } else { 0 },
+                quic_cc: prefs.quic.cc.label(),
+                trace: Some({
+                    let inner = inner.clone();
+                    Arc::new(move |l: String| inner.log(format!("send #{id}: file {}/{n_files} {l}", k + 1)))
+                }),
+            };
+            let qc = match quic::client_config_tuned(cfg.clone(), prefs.quic) {
+                Ok(q) => q,
+                Err(e) => return Err(fail(e)),
+            };
+            let (cfg, ep) = (cfg.clone(), ep.clone());
+            set.spawn(async move { (k, name, size, big, send::run(path, cfg, Some((ep, qc)), opts).await) });
+        }
+        let Some(j) = set.join_next().await else { break Ok(()) };
+        let (k, name, size, big, r) = match j {
+            Ok(x) => x,
+            Err(e) => break Err(("failed", e.to_string())),
         };
-        let opts = send::Opts {
-            // Cable: no loss, but each usbmux tunnel has its own small window, and the lane
-            // scaler needs Linux TCP_INFO (absent on Windows and iOS), so open 8 at once.
-            addr, token, lanes: if cable.is_some() { 8 } else if cc { 1 } else { 6 }, lanes_max: 8, auto: cable.is_none(),
-            patience: Duration::from_secs(300),
-            net: NetOpts { cc: (cc && cable.is_none()).then(|| "bbr".to_string()), mptcp: false },
-            // Endgame re-sends a chunk stuck on another lane. A cable never loses data, so a stuck
-            // chunk means the receiver is busy, and a second copy only adds to its backlog.
-            endgame: cable.is_none(),
-            transport: if cable.is_some() { send::Transport::Tcp } else { pref_t }, compress: pref_c,
-            progress: Some(progress), cancel: Some(cancel.clone()), dial: cable.clone(),
-            quic_cc: prefs.quic.cc.label(),
-            trace: Some({
-                let (inner, n) = (inner.clone(), files.len());
-                Arc::new(move |l: String| inner.log(format!("send #{id}: file {}/{n} {l}", k + 1)))
-            }),
-        };
-        let qc = quic::client_config_tuned(cfg.clone(), prefs.quic).map_err(fail)?;
-        let r = send::run(path, cfg.clone(), Some((ep.clone(), qc)), opts).await;
-        reporter.abort();
+        names.remove(&name);
+        if big {
+            alone = false;
+        }
         match r {
             Ok(v) => {
-                done += size;
+                progress[k].store(size, Relaxed);
                 let q = &v["quic"];
                 let quic = if q.is_object() {
                     format!(" | QUIC rtt {:.1} ms (min {:.1}), lost {}/{} pkts, cwnd {} KB, mtu {}",
                         q["rtt_ms"].as_f64().unwrap_or(0.0), q["min_rtt_ms"].as_f64().unwrap_or(0.0),
                         q["lost_packets"], q["sent_packets"], q["cwnd"].as_u64().unwrap_or(0) / 1024, q["mtu"])
                 } else { String::new() };
-                inner.log(format!("send #{id}: file {}/{}: {} in {:.2}s = {:.1} MB/s via {} ({}), on wire {} ({} zstd chunks), dup {}, reconnects {}, resent {}{quic}",
-                    k + 1, files.len(), mb(size), v["elapsed_s"].as_f64().unwrap_or(0.0), v["file_MBps"].as_f64().unwrap_or(0.0),
+                let links = match (v["transport"].as_str(), v["link_bytes"].as_array()) {
+                    (Some(t), Some(l)) if t.starts_with("cable+") && l.len() == 2 =>
+                        format!(" | cable {} + Wi-Fi {}", mb(l[0].as_u64().unwrap_or(0)), mb(l[1].as_u64().unwrap_or(0))),
+                    _ => v["bond"].as_str().map(|b| format!(" | {b}")).unwrap_or_default(),
+                };
+                inner.log(format!("send #{id}: file {}/{}: {} in {:.2}s = {:.1} MB/s via {} ({}), on wire {} ({} zstd chunks), dup {}, reconnects {}, resent {}{links}{quic}",
+                    k + 1, n_files, mb(size), v["elapsed_s"].as_f64().unwrap_or(0.0), v["file_MBps"].as_f64().unwrap_or(0.0),
                     v["transport"].as_str().unwrap_or("?"), v["cc"].as_str().unwrap_or("?"), mb(v["wire_bytes"].as_u64().unwrap_or(0)),
                     v["zstd_chunks"], mb(v["dup_bytes"].as_u64().unwrap_or(0)), v["reconnects"], v["resent_chunks"]));
-                per_file.push(v);
+                per_file[k] = v;
             }
-            Err(_) if cancel.is_set() => {
-                notify_cancel(&route, addr, &cfg, &ep, token).await;
-                return Err(("canceled", "canceled".into()));
-            }
+            Err(_) if cancel.is_set() => break Err(("canceled", "canceled".into())),
             Err(e) => {
                 let m = e.to_string();
                 let state = if m.contains("canceled") || m.contains("invalid invitation") { "canceled_by_peer" } else { "failed" };
-                return Err((state, m));
+                break Err((state, m));
             }
         }
+    };
+    reporter.abort();
+    if let Err((state, m)) = result {
+        let user = cancel.is_set();
+        cancel.fire(); // stop the other files of the batch
+        set.abort_all();
+        while set.join_next().await.is_some() {}
+        if user {
+            notify_cancel(&route, addr, &cfg, &ep, token).await;
+        }
+        return Err((state, m));
     }
     let el = t_all.elapsed().as_secs_f64();
     inner.log(format!("send #{id}: done, {} in {el:.2}s = {:.1} MB/s overall", mb(total), total as f64 / 1e6 / el.max(1e-3)));

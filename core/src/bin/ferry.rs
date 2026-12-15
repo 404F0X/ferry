@@ -152,7 +152,7 @@ fn main() {
                 };
                 let out = send::run(src, ccfg, quic, send::Opts {
                     addr: (host, port).into(), token, lanes, lanes_max: 8, auto, patience: Duration::from_secs(patience),
-                    net, endgame: !a.flag("--no-endgame"), transport, compress, progress: None, cancel: None, dial: None,
+                    net, endgame: !a.flag("--no-endgame"), transport, compress, progress: None, cancel: None, dial: None, bond: None, bond_tcp: 0,
                     quic_cc: tune.cc.label(),
                     trace: a.flag("--trace").then(|| std::sync::Arc::new(|l: String| eprintln!("{l}")) as std::sync::Arc<dyn Fn(String) + Send + Sync>),
                 }).await?;

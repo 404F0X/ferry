@@ -8,7 +8,7 @@ use std::io;
 use std::net::SocketAddr;
 use crate::plat;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -31,8 +31,12 @@ pub struct Opts {
     /// Raw bytes the receiver has confirmed, for progress display.
     pub progress: Option<Arc<AtomicU64>>,
     pub cancel: Option<Arc<Cancel>>,
-    /// Open the byte pipe some other way (cable tunnel). Implies TCP lanes, no QUIC.
+    /// Open the byte pipe some other way (cable tunnel). Lanes 0..lanes use it.
     pub dial: Option<crate::usb::Dialer>,
+    /// Bonding: with `dial`, also send over Wi-Fi to this address, pulling chunks from the same
+    /// queue, so the two links add up. QUIC there, or `bond_tcp` TCP lanes if non-zero.
+    pub bond: Option<SocketAddr>,
+    pub bond_tcp: u16,
     /// Called once a second with a one-line snapshot of the transfer (diagnostics log).
     pub trace: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// Congestion controller name for results ("ferrycc2", "bbr", ...); QUIC only.
@@ -106,6 +110,8 @@ struct Sched {
     nacked: u32,
     /// Raw bytes acknowledged in this run (for the per-second rate; never decreases).
     acked_bytes: u64,
+    /// The same, by link: [primary (cable or only path), bonded Wi-Fi].
+    acked_link: [u64; 2],
     hashes: Vec<Option<[u8; 32]>>,
     incarnation: Option<[u8; 16]>,
     fin_lane: Option<u16>,
@@ -134,6 +140,8 @@ struct Shared {
     end: Notify,
     // adaptive compression
     level_idx: AtomicUsize,
+    /// Chunks in a row the zstd probe found incompressible (photos, video, archives).
+    raw_streak: AtomicU32,
     t_enc_ns: AtomicU64,
     t_send_ns: AtomicU64,
     cpu: tokio::sync::Semaphore,
@@ -176,6 +184,16 @@ fn stamp_of(m: &std::fs::Metadata) -> plat::Stamp {
 }
 
 impl Shared {
+    /// 0 = the primary link (cable, or the only path), 1 = the bonded Wi-Fi link.
+    fn link(&self, lane: u16) -> usize {
+        let wifi = self.opts.bond.is_some() && (lane >= QUIC_LANE || lane >= self.opts.lanes);
+        wifi as usize
+    }
+
+    fn quic_addr(&self) -> SocketAddr {
+        self.opts.bond.unwrap_or(self.opts.addr)
+    }
+
     fn report(&self, nacked: u32) {
         if let Some(p) = &self.opts.progress {
             p.store((nacked as u64 * CHUNK as u64).min(self.desc.size), Relaxed);
@@ -214,8 +232,12 @@ impl Shared {
         if self.opts.endgame {
             // Endgame: a chunk stuck on another lane well past the normal ACK latency.
             let limit = Duration::from_secs_f64((s.ack_ewma * 3.0).max(0.25));
+            // Bonded: only across links (the fast link finishes the slow one's tail); lanes of
+            // one link share its bottleneck, so a copy there only competes with the original.
+            let bonded = self.opts.bond.is_some();
             let pick = s.inflight.iter()
-                .filter(|(_, f)| f.lane != lane && !f.dup && f.sent.elapsed() > limit)
+                .filter(|(_, f)| f.lane != lane && (!bonded || self.link(f.lane) != self.link(lane)))
+                .filter(|(_, f)| !f.dup && f.sent.elapsed() > limit)
                 .min_by_key(|(_, f)| f.sent).map(|(i, _)| *i);
             if let Some(i) = pick {
                 s.inflight.get_mut(&i).unwrap().dup = true;
@@ -236,6 +258,7 @@ impl Shared {
             s.acked_bytes += self.desc.len_of(i) as u64;
             s.last_progress = Instant::now();
             if let Some(f) = s.inflight.remove(&i) {
+                s.acked_link[self.link(f.lane)] += self.desc.len_of(i) as u64;
                 let t = f.sent.elapsed().as_secs_f64();
                 s.ack_ewma = if s.ack_ewma == 0.0 { t } else { s.ack_ewma * 0.9 + t * 0.1 };
             }
@@ -307,7 +330,14 @@ impl Shared {
         let (raw, hash) = self.read_chunk(i)?;
         let raw_len = raw.len();
         let mut out = take_buf(0);
-        let codec = encode(&raw, self.level(), &mut out);
+        // After 8 incompressible chunks in a row, probe only every 16th: a photo or video
+        // library costs no CPU for compression attempts, and a change of content is still seen.
+        let level = self.level();
+        let skip = level > 0 && self.raw_streak.load(Relaxed) >= 8 && i % 16 != 0;
+        let codec = if skip { RAW } else { encode(&raw, level, &mut out) };
+        if !skip && level > 0 {
+            if codec == RAW { self.raw_streak.fetch_add(1, Relaxed); } else { self.raw_streak.store(0, Relaxed); }
+        }
         let wire = if codec == RAW { give_buf(out); raw } else { give_buf(raw); out };
         self.t_enc_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         Ok(Encoded { i, dup, hash, codec, wire, raw_len })
@@ -504,13 +534,13 @@ async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(sh: &Arc<Shared>
 }
 
 async fn session(sh: &Arc<Shared>, lane: u16) -> io::Result<()> {
-    let tcp = match &sh.opts.dial {
+    let tcp = match sh.opts.dial.as_ref().filter(|_| sh.link(lane) == 0) {
         Some(d) => {
             let t = tokio::time::timeout(Duration::from_secs(8), d()).await.map_err(|_| bad("cable dial timeout"))??;
             let _ = net::tune(&socket2::SockRef::from(&t), &sh.opts.net, true);
             t
         }
-        None => net::connect(sh.opts.addr, &sh.opts.net).await?,
+        None => net::connect(sh.quic_addr(), &sh.opts.net).await?,
     };
     let cc = net::cc_name(&tcp);
     sh.socks.lock().unwrap().insert(lane, socket2::SockRef::from(&tcp).try_clone()?);
@@ -640,7 +670,7 @@ async fn quic_session(sh: &Arc<Shared>, lane: u16) -> io::Result<()> {
     let conn = match pre {
         Some(c) => c,
         None => {
-            let c = ep.connect_with(cfg.clone(), sh.opts.addr, "ferry-lan").map_err(|e| bad(e.to_string()))?;
+            let c = ep.connect_with(cfg.clone(), sh.quic_addr(), "ferry-lan").map_err(|e| bad(e.to_string()))?;
             tokio::time::timeout(Duration::from_secs(5), c).await.map_err(|_| bad("QUIC timeout"))?
                 .map_err(|e| bad(e.to_string()))?
         }
@@ -657,7 +687,10 @@ async fn quic_session(sh: &Arc<Shared>, lane: u16) -> io::Result<()> {
     };
     let workers = async {
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..crate::quic::STREAMS {
+        // Each worker holds a chunk from the shared queue. Bonded, that claim must stay near
+        // what Wi-Fi moves in about a second, or the cable runs dry while Wi-Fi sits on the tail.
+        let workers = if sh.opts.bond.is_some() { 16 } else { crate::quic::STREAMS };
+        for _ in 0..workers {
             set.spawn(quic_worker(sh.clone(), lane, conn.clone(), ctl_tx.clone()));
         }
         while let Some(r) = set.join_next().await {
@@ -780,27 +813,32 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
     let n = desc.count();
     let sh = Arc::new(Shared {
         s: Mutex::new(Sched {
-            queue: VecDeque::new(), inflight: HashMap::new(), acked: vec![false; n as usize], nacked: 0, acked_bytes: 0,
+            queue: VecDeque::new(), inflight: HashMap::new(), acked: vec![false; n as usize], nacked: 0, acked_bytes: 0, acked_link: [0; 2],
             hashes: vec![None; n as usize], incarnation: None, fin_lane: None, done: None, fatal: None,
             ack_ewma: 0.0, last_progress: Instant::now(), stats: Stats::default(), cc: String::new(), quic: None,
         }),
         note: Notify::new(), file: Arc::new(file), path, stamp: st, job: desc.job(), desc, n, tls, opts, started,
         socks: Mutex::new(HashMap::new()), end: Notify::new(),
-        level_idx: AtomicUsize::new(1), t_enc_ns: AtomicU64::new(0), t_send_ns: AtomicU64::new(0),
+        level_idx: AtomicUsize::new(1), raw_streak: AtomicU32::new(0), t_enc_ns: AtomicU64::new(0), t_send_ns: AtomicU64::new(0),
         cpu: tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get())),
         quic, pre: Mutex::new(None), use_quic: AtomicBool::new(false), conn: Mutex::new(None),
     });
     // Transport: QUIC unless it cannot even complete a handshake (UDP blocked), then TCP.
     let mut transport = "tcp";
-    if sh.opts.transport != Transport::Tcp && sh.opts.dial.is_none() {
+    let bond = sh.opts.bond.is_some() && sh.opts.dial.is_some();
+    let try_quic = if bond { sh.opts.bond_tcp == 0 } else { sh.opts.transport != Transport::Tcp && sh.opts.dial.is_none() };
+    let mut bond_note = None;
+    if try_quic {
         let (ep, cfg) = sh.quic.as_ref().unwrap();
-        let tries = ep.connect_with(cfg.clone(), sh.opts.addr, "ferry-lan").map_err(|e| bad(e.to_string()))?;
+        let tries = ep.connect_with(cfg.clone(), sh.quic_addr(), "ferry-lan").map_err(|e| bad(e.to_string()))?;
         match tokio::time::timeout(Duration::from_millis(1500), tries).await {
             Ok(Ok(c)) => {
                 *sh.pre.lock().unwrap() = Some(c);
                 sh.use_quic.store(true, Relaxed);
                 transport = "quic";
             }
+            Ok(Err(e)) if bond => bond_note = Some(format!("Wi-Fi QUIC failed: {e}")),
+            Err(_) if bond => bond_note = Some("Wi-Fi QUIC handshake timeout".to_string()),
             Ok(Err(e)) if sh.opts.transport == Transport::Quic => return Err(bad(format!("QUIC: {e}"))),
             Err(_) if sh.opts.transport == Transport::Quic => return Err(bad("QUIC handshake timeout")),
             _ => {}
@@ -808,12 +846,21 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
     }
     let quic_mode = sh.use_quic.load(Relaxed);
     let hybrid = quic_mode && sh.opts.transport == Transport::Hybrid;
-    let tcp_lanes = if quic_mode && !hybrid { 0 } else { sh.opts.lanes };
+    // A lane with nothing to carry only costs a handshake: a 3-chunk file gets 3 lanes.
+    let primary = sh.opts.lanes.min(n.clamp(1, u16::MAX as u32) as u16);
+    let tcp_lanes = if bond || !quic_mode || hybrid { primary } else { 0 };
     let mut lanes: Vec<_> = (0..tcp_lanes).map(|l| tokio::spawn(lane_loop(sh.clone(), l))).collect();
     if quic_mode {
         lanes.push(tokio::spawn(lane_loop(sh.clone(), QUIC_LANE)));
     }
-    if quic_mode {
+    if bond && sh.opts.bond_tcp > 0 {
+        let first = sh.opts.lanes;
+        let wifi = sh.opts.bond_tcp.min(n.clamp(1, u16::MAX as u32) as u16);
+        lanes.extend((first..first + wifi).map(|l| tokio::spawn(lane_loop(sh.clone(), l))));
+    }
+    if bond {
+        transport = if quic_mode { "cable+quic" } else if sh.opts.bond_tcp > 0 { "cable+tcp" } else { "tcp" };
+    } else if quic_mode {
         transport = if hybrid { "hybrid" } else { "quic" };
     }
     let mut levels: Vec<(f64, i32)> = vec![(0.0, sh.level())];
@@ -887,6 +934,9 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
         }
         let remaining = sh.s.lock().unwrap().queue.len();
         let count = lanes.len() as u16 - quic_mode as u16;
+        if bond {
+            continue; // fixed lanes on both links
+        }
         if sh.opts.auto && count < sh.opts.lanes_max && Instant::now() >= hold && remaining > 16 * count as usize
             && busy > 100_000 && limited * 4 > busy {
             // Each socket is capped by the same buffer limit, so double: 1 -> 2 -> 4 -> 8.
@@ -914,7 +964,7 @@ pub async fn run(path: PathBuf, tls: Arc<rustls::ClientConfig>, quic: Option<(qu
         "file_MBps": sh.desc.size as f64 / 1e6 / el,
         "data_bytes": st.data_bytes, "dup_bytes": st.dup_bytes, "resent_chunks": st.resent_chunks,
         "repair_chunks": st.repair_chunks, "reconnects": st.reconnects, "reused_chunks": st.reused_chunks,
-        "first_data_s": st.first_data_s, "quic": s.quic.clone(),
+        "first_data_s": st.first_data_s, "quic": s.quic.clone(), "link_bytes": s.acked_link, "bond": bond_note,
     }))
 }
 
@@ -924,6 +974,7 @@ struct TraceBase {
     acked: u64,
     wire: u64,
     dup: u64,
+    link: [u64; 2],
 }
 
 struct QuicBase {
@@ -944,7 +995,7 @@ impl QuicBase {
 /// One line: what moved in the last `dt` seconds, where the chunks are, and (QUIC) what
 /// the path and FerryCC look like. Stalls show up as "0.0 MB/s acked" with chunks in flight.
 fn trace_line(sh: &Shared, dt: f64, b: &mut TraceBase, q: &mut QuicBase) -> String {
-    let (acked, wire, dup, inflight, queue, ack_ms, lanes) = {
+    let (acked, wire, dup, inflight, queue, ack_ms, lanes, link) = {
         let s = sh.s.lock().unwrap();
         let mut per: std::collections::BTreeMap<u16, u32> = Default::default();
         for f in s.inflight.values() {
@@ -952,13 +1003,16 @@ fn trace_line(sh: &Shared, dt: f64, b: &mut TraceBase, q: &mut QuicBase) -> Stri
         }
         let lanes: Vec<String> = per.iter()
             .map(|(l, c)| if *l >= QUIC_LANE { format!("quic:{c}") } else { format!("{l}:{c}") }).collect();
-        (s.acked_bytes, s.stats.wire_bytes, s.stats.dup_bytes, s.inflight.len(), s.queue.len(), s.ack_ewma * 1e3, lanes.join(" "))
+        (s.acked_bytes, s.stats.wire_bytes, s.stats.dup_bytes, s.inflight.len(), s.queue.len(), s.ack_ewma * 1e3, lanes.join(" "), s.acked_link)
     };
     let rate = |now: u64, then: u64| now.saturating_sub(then) as f64 / 1e6 / dt;
     let mut line = format!(
         "t={:.1}s {:.1} MB/s acked, {:.1} MB/s on wire, dup +{:.1} MB, in flight {inflight} [{lanes}], queued {queue}, ack {ack_ms:.0} ms, zstd {}",
         sh.started.elapsed().as_secs_f64(), rate(acked, b.acked), rate(wire, b.wire), dup.saturating_sub(b.dup) as f64 / 1e6, sh.level());
-    *b = TraceBase { acked, wire, dup };
+    if sh.opts.bond.is_some() {
+        line += &format!(" | cable {:.1} MB/s + wifi {:.1} MB/s", rate(link[0], b.link[0]), rate(link[1], b.link[1]));
+    }
+    *b = TraceBase { acked, wire, dup, link };
     let conn = sh.conn.lock().unwrap().clone();
     if let Some(c) = conn {
         use crate::cc::PROBE;
@@ -971,7 +1025,7 @@ fn trace_line(sh: &Shared, dt: f64, b: &mut TraceBase, q: &mut QuicBase) -> Stri
         if da > 0 {
             let lim_pct = limited.saturating_sub(q.limited) as f64 * 100.0 / da as f64;
             line += &format!(
-                " | {} rate {:.1} MB/s, min_rtt {:.1} ms, window {} KB (aggregation +{} KB), in flight {} KB, window-limited {lim_pct:.0}%, heavy-loss rounds +{}{}",
+                " | {} rate {:.1} MB/s, min_rtt {:.1} ms, window {} KB (aggregation +{} KB), in flight {} KB, held back by window/pacing {lim_pct:.0}%, heavy-loss rounds +{}{}",
                 sh.opts.quic_cc, PROBE.rate.load(Relaxed) as f64 / 1e6, PROBE.min_rtt_us.load(Relaxed) as f64 / 1e3,
                 PROBE.window.load(Relaxed) / 1024, PROBE.extra.load(Relaxed) / 1024, PROBE.in_flight.load(Relaxed) / 1024,
                 heavy.saturating_sub(q.heavy), if PROBE.startup.load(Relaxed) { ", startup" } else { "" });

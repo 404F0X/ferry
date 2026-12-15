@@ -327,6 +327,10 @@
         <div class="seg" data-k="transport"><button data-v="auto">自动</button><button data-v="quic">QUIC</button><button data-v="tcp">TCP</button></div>
         <div style="margin:12px 0 8px">压缩</div>
         <div class="seg" data-k="compress"><button data-v="auto">自动</button><button data-v="off">关闭</button></div>
+        <div style="margin:12px 0 8px">插着数据线时同时用 Wi‑Fi</div>
+        <div class="seg" data-k="bond"><button data-v="auto">开</button><button data-v="off">关</button></div>
+        <div style="margin:12px 0 8px">Wi‑Fi 上的 TCP 连接数</div>
+        <div class="seg" data-k="lanes"><button data-v="auto">6</button><button data-v="8">8</button><button data-v="12">12</button><button data-v="16">16</button></div>
         <div style="margin:12px 0 8px">QUIC 拥塞控制</div>
         <div class="seg" data-k="cc"><button data-v="auto">Ferry v3</button><button data-v="ferry2">v2</button><button data-v="bbr">BBR</button><button data-v="cubic">Cubic</button></div>
         <div style="margin:12px 0 8px">QUIC 确认（ACK）</div>
@@ -471,9 +475,13 @@
         if (e.ev === 'peers') S.lan = (e.peers || []).filter((p) => p.addr && p.port);
         else S.usb = (e.peers || []).filter((p) => p.usb && p.fp);
         // A device on the cable is shown once, as the cable (faster, and works with no Wi-Fi).
+        // If it is on the Wi-Fi too, its addresses ride along: the core then uses both links.
         const fps = new Set(S.usb.map((p) => p.fp));
-        const ps = [...S.usb, ...S.lan.filter((p) => !fps.has(p.fp))];
-        const key = (l) => l.map((p) => p.id + p.name + (p.usb ? 'usb' : (p.addrs || [p.addr]).join(','))).join('|');
+        const lanOf = (u) => S.lan.find((p) => p.fp === u.fp);
+        const ps = [...S.usb.map((u) => { const l = lanOf(u); return l ? { ...u, lan: { addr: l.addr, addrs: l.addrs, port: l.port } } : u; }),
+          ...S.lan.filter((p) => !fps.has(p.fp))];
+        const where = (p) => (p.addrs || [p.addr]).join(',') + ':' + p.port;
+        const key = (l) => l.map((p) => p.id + p.name + (p.usb ? 'usb' + (p.lan ? where(p.lan) : '') : where(p))).join('|');
         if (key(ps) !== key(S.peers)) { S.peers = ps; S.devDirty = true; if (canRelayout()) layoutDevices(); }
         break;
       }

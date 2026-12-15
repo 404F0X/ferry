@@ -196,7 +196,7 @@ impl Job {
                 v.extend_from_slice(&rec_check(&id, *i, h));
             }
             t.write_all(&v)?;
-            t.sync_all()?;
+            plat::flush(&t)?;
         }
         fs::rename(&tmp, &jpath)?;
         sync_dir(&stage)?;
@@ -241,7 +241,7 @@ impl Job {
         if batch.is_empty() {
             return Ok(());
         }
-        self.with_file(|f| f.sync_data())?;
+        self.with_file(plat::flush)?;
         let mut v = Vec::with_capacity(batch.len() * REC);
         for (i, h) in &batch {
             v.extend_from_slice(&i.to_le_bytes());
@@ -249,7 +249,7 @@ impl Job {
             v.extend_from_slice(&rec_check(&self.id, *i, h));
         }
         jf.write_all(&v)?;
-        jf.sync_data()
+        plat::flush(jf)
     }
 
     fn with_file<R>(&self, f: impl FnOnce(&File) -> io::Result<R>) -> io::Result<R> {
@@ -339,7 +339,7 @@ impl Job {
         self.checkpoint()?;
         let g = self.file.read().unwrap();
         let file = g.as_ref().ok_or_else(|| bad("job closed"))?;
-        file.sync_data()?;
+        plat::flush(file)?;
         if self.verify_disk && self.n > 0 {
             // Drop the page cache first, otherwise "re-reading" only re-reads RAM.
             plat::drop_cache(file);
@@ -381,8 +381,13 @@ impl Job {
             let mut g = self.file.write().unwrap();
             let file = g.take().ok_or_else(|| bad("job closed"))?;
             file.set_len(self.desc.size)?;
-            file.sync_all()?;
+            plat::flush(&file)?;
         }
+        // Files of one batch finish concurrently: choosing a free name and taking it must be
+        // one step, or two "IMG_0001.HEIC" pick the same name and the second rename replaces
+        // the first (Windows rename overwrites).
+        static PUBLISH: Mutex<()> = Mutex::new(());
+        let taking = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
         let (files, target) = match &self.batch.out_dir {
             Some(d) => {
                 fs::create_dir_all(d)?;
@@ -399,6 +404,7 @@ impl Job {
             }
         };
         plat::move_file(&self.stage.join("data.part"), &target)?;
+        drop(taking);
         sync_dir(&files)?;
         fs::create_dir_all(&self.fin_dir)?;
         let tmp = self.fin_dir.join(".ferry4-receipt.tmp");
@@ -406,7 +412,7 @@ impl Job {
             let mut f = File::create(&tmp)?;
             f.write_all(&self.id)?;
             f.write_all(r)?;
-            f.sync_all()?;
+            plat::flush(&f)?;
         }
         fs::rename(&tmp, self.fin_dir.join(".ferry4-receipt"))?;
         sync_dir(&self.fin_dir)?;

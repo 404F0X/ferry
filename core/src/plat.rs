@@ -80,11 +80,29 @@ pub fn drop_cache(_f: &File) {
     }
 }
 
+/// Make a file's writes durable before anything written after this call.
+///
+/// Apple: F_BARRIERFSYNC. std's sync_all/sync_data use F_FULLFSYNC there, which also drains
+/// the drive's own cache and costs tens of milliseconds each; a received file took about 14 of
+/// them. A barrier keeps the order the journal and receipts rely on (data before the record
+/// that says it is there) at a fraction of the cost; a power cut may lose the last moments,
+/// which resume then re-sends. Elsewhere: fdatasync / FlushFileBuffers.
+pub fn flush(f: &File) -> io::Result<()> {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+    }
+    f.sync_data()
+}
+
 /// Persist a directory entry change. Windows has no portable directory fsync.
 pub fn sync_dir(p: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(p)?.sync_all()
+        flush(&File::open(p)?)
     }
     #[cfg(not(unix))]
     {

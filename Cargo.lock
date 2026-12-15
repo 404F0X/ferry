@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "ferry_core"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "libc",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "ferry_desktop"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "ferry_core",
  "gethostname",
